@@ -1,10 +1,10 @@
 # AgentReceipt
 
-AgentReceipt creates a privacy-safe record of what an AI coding agent did: tool and command lifecycle events, changed file paths, verification results, and Git state. Eligible local observations can also become reviewable read-only recipes or component-level preflight plans. Public receipts deliberately leave out prompts, messages, reasoning, source code, command text, and command output.
+AgentReceipt records an AI coding agent's observed activity: tool and command lifecycle events, changed file paths, verification results, and Git state. Eligible observations can be saved as read-only recipes or used to plan later work. Public receipts deliberately leave out prompts, messages, reasoning, source code, command text, and command output.
 
 The project is pre-alpha. Receipts are useful evidence, not proof that every action was observed or every claim is true.
 
-## The 60-second public demo
+## Public demo
 
 1. **Capture locally.** AgentReceipt wraps one local Codex run and writes a sanitized **draft** receipt. Private capture data stays on the local machine; only the privacy-safe draft is selected for commit.
 2. **Commit the result.** The draft is committed as `demo/receipt-draft.json` alongside the harmless [`demo/hello.txt`](demo/hello.txt) change.
@@ -39,7 +39,7 @@ node packages/cli/dist/src/bin.js --help
 
 ## Observe, learn, replay, and runback
 
-AgentReceipt has two local reuse paths. **Replay** preserves one eligible observed workflow as a canonical, deterministic read-only recipe. **Runback** decomposes eligible evidence into functional components—observe, transform, act, verify, and recover—and assembles a policy-checked rail for a new structured intent.
+AgentReceipt has two local reuse paths. **Replay** preserves one eligible observed workflow as a canonical, deterministic read-only recipe. **Runback** decomposes eligible evidence into functional components (observe, transform, act, verify, and recover) and checks whether they can be reused for a new structured request.
 
 The end-to-end workflow is:
 
@@ -72,7 +72,7 @@ The automated fixture exercises this full loop. A live Codex run produces a caps
 
 ### Component-level runback
 
-The `@agentreceipt/runback` package implements task-agnostic reuse for observed tool work. It stores normalized functional components and evidence receipts instead of whole historical runs, splits a new structured intent into needs, and returns a policy-checked optimized rail. Components from unrelated tasks compete on capability, artifact fit, reliability, evidence diversity, freshness, and scope fit; prompt similarity is deliberately not part of the score.
+The `@agentreceipt/runback` package implements task-agnostic reuse for observed tool work. It stores normalized functional components and evidence receipts instead of whole historical runs, splits a new structured intent into needs, and returns a plan checked against the policy. Components from unrelated tasks compete on capability, artifact fit, reliability, evidence diversity, freshness, and scope fit; prompt similarity is deliberately not part of the score.
 
 `agentreceipt learn` now releases the eligible capsule's individual components into an immutable, ignored local release. To ask for a rail, provide a bounded structured request:
 

@@ -45,7 +45,7 @@ All synthetic strings and records were data passed to the in-memory classifier. 
 | Embedded commands | Unsafe to generalize | Local documentation provides no structured argument boundary, and benign-looking envelopes are indistinguishable from executable near misses using the current string and enum. | A stable documented Codex event field that separates executable and argument vector from display or shell text, plus exact platform semantics and adversarial tests proving that extra execution cannot be smuggled through. |
 | Unsupported items | Unsafe to generalize | The current enum collapses plan, write, tool, and network categories, and the privacy-safe live diagnostic did not retain the specific observed item type. | A privacy-reviewed type-specific enum for the observed item, a documented guarantee for that exact type's execution semantics, and adversarial tests proving it can be ignored or modeled without hiding an action. |
 
-The supported recommendation is to keep the current fail-closed behavior unchanged. This is not evidence that no safe future rule can exist; it is evidence that the current locally documented and privacy-safe shapes are insufficient to justify one. No production fix, wrapper normalization, generic item-ignore rule, live retry, replay, comparison, speed claim, or token claim follows from this investigation.
+Keep the current fail-closed behavior. The available event shapes do not justify a broader rule; the table above lists what would be needed to reconsider. No production fix, wrapper normalization, generic item-ignore rule, live retry, replay, comparison, speed claim, or token claim follows from this investigation.
 
 ## Validation evidence
 
