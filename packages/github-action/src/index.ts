@@ -11,6 +11,7 @@ function fatalReport(): ValidationReport {
   return {
     passed: false,
     failureCode: "invalid_github_context",
+    verificationStatus: "unavailable",
     checks: [
       { name: "schema", status: "not_run", reason: "GitHub context validation failed safely." },
       { name: "privacy", status: "not_run", reason: "GitHub context validation failed safely." },
@@ -61,13 +62,19 @@ async function run(): Promise<void> {
   }
 
   core.setOutput("result", report.passed ? "pass" : "fail");
+  core.setOutput("verification-status", report.verificationStatus);
   if (report.checks.some((entry) => entry.status === "warning")) {
     core.warning("AgentReceipt accepted a partial capture by explicit opt-in.");
   }
   if (!report.passed) {
-    core.setFailed("AgentReceipt validation failed. See the step summary for safe check results.");
+    core.setFailed("Receipt validation failed. Recorded verification is unavailable. See the step summary.");
   } else {
-    core.info("AgentReceipt validation passed.");
+    core.info("Receipt validation passed.");
+    if (report.verificationStatus === "passed") {
+      core.info("Recorded verification passed.");
+    } else {
+      core.warning(`Recorded verification: ${report.verificationStatus.replace("_", " ")}. Receipt validation only checks the evidence.`);
+    }
   }
 }
 

@@ -123,7 +123,9 @@ test("finish can generate a valid simulated failure receipt", async () => {
   await withFixture(async ({ dependencies, times }) => {
     await executeCli(["start", "--title", "Demonstrate a failed check"], dependencies);
     times.current = new Date("2026-07-17T20:01:00.000Z");
-    await executeCli(["finish", "--result", "fail", "--tests", "5"], dependencies);
+    const output = await executeCli(["finish", "--result", "fail", "--tests", "5"], dependencies);
+    assert.match(output, /^Verification: failed$/m);
+    assert.match(await executeCli(["inspect"], dependencies), /^Verification: failed$/m);
 
     const receipt = JSON.parse(await executeCli(["inspect", "--json"], dependencies));
     assert.equal(receipt.session.status, "failed");
@@ -269,6 +271,7 @@ test("codex command writes a sanitized, schema-valid real capture receipt", asyn
     ], codexDependencies);
 
     assert.match(output, /Captured a wrapped Codex AgentReceipt/);
+    assert.match(output, /^Verification: passed$/m);
     assert.match(output, /complete for declared surface/);
     assert.equal(output.includes(promptSecret), false);
     assert.equal(output.includes("verify-secret-command"), false);
@@ -290,11 +293,12 @@ test("codex command writes a sanitized, schema-valid real capture receipt", asyn
 
     const summary = await executeCli(["inspect"], codexDependencies);
     assert.match(summary, /CODEX RECEIPT — COMPLETE FOR DECLARED SURFACE/);
+    assert.match(summary, /^Verification: passed$/m);
     assert.match(summary, /line counts unavailable/);
   });
 });
 
-test("codex command labels a receipt partial when independent verification is omitted", async () => {
+test("codex distinguishes a missing verification from a recorded failure", async () => {
   await withFixture(async ({ root, dependencies }) => {
     const codexDependencies = {
       ...dependencies,
@@ -321,11 +325,30 @@ test("codex command labels a receipt partial when independent verification is om
       }),
     };
 
-    await executeCli(["codex", "--title", "No verification", "--prompt", "harmless"], codexDependencies);
+    const output = await executeCli(["codex", "--title", "No verification", "--prompt", "harmless"], codexDependencies);
+    assert.match(output, /^Verification: not_run$/m);
     const receipt = JSON.parse(await executeCli(["inspect", "--json"], codexDependencies));
     assert.equal(receipt.capture.status, "partial");
     assert.equal(receipt.verification.status, "not_run");
     assert.match(receipt.capture.limitations.join("\n"), /No independent verification command/);
+
+    const failed = await executeCli([
+      "codex", "--title", "Failing check", "--prompt", "harmless", "--verify", "private-check",
+    ], {
+      ...codexDependencies,
+      runVerification: async () => ({
+        startedAt: dependencies.now().toISOString(),
+        endedAt: dependencies.now().toISOString(),
+        durationMs: 0,
+        exitCode: 7,
+      }),
+    });
+    assert.match(failed, /^Capture: complete for declared surface$/m);
+    assert.match(failed, /^Verification: failed$/m);
+    assert.doesNotMatch(failed, /private-check/);
+    assert.match(await executeCli(["inspect"], dependencies), /^Verification: failed$/m);
+    const recorded = JSON.parse(await executeCli(["inspect", "--json"], dependencies));
+    assert.equal(recorded.verification.status, "failed");
   });
 });
 

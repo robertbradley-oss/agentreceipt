@@ -28,6 +28,11 @@ interface ReceiptView {
   integrity?: { content_digest: string };
 }
 
+export function formatVerification(receipt: AgentReceipt): string {
+  const view = receipt as unknown as ReceiptView;
+  return `Verification: ${view.verification.status}`;
+}
+
 export function formatReceipt(receipt: AgentReceipt): string {
   const view = receipt as unknown as ReceiptView;
   const simulated = view.capture.source === "simulated";
@@ -46,15 +51,15 @@ export function formatReceipt(receipt: AgentReceipt): string {
   const lines = [
     heading,
     "=".repeat(heading.length),
-    `Task:       ${view.task.title}`,
-    `Status:     ${view.verification.status}`,
-    `Capture:    ${view.capture.status?.replaceAll("_", " ") ?? "unspecified"}`,
-    `Surface:    ${view.capture.surface ?? view.capture.source}`,
-    `Repository: ${view.repository.owner}/${view.repository.name} (${view.repository.branch})`,
-    `Binding:    ${view.repository.binding_status}`,
-    `Receipt:    ${view.receipt_id}`,
-    `Events:     ${view.events.length}`,
-    `Tests:      ${view.verification.tests.passed} passed, ${view.verification.tests.failed} failed, ${view.verification.tests.skipped} skipped`,
+    `Task:         ${view.task.title}`,
+    formatVerification(receipt),
+    `Capture:      ${view.capture.status?.replaceAll("_", " ") ?? "unspecified"}`,
+    `Surface:      ${view.capture.surface ?? view.capture.source}`,
+    `Repository:   ${view.repository.owner}/${view.repository.name} (${view.repository.branch})`,
+    `Binding:      ${view.repository.binding_status}`,
+    `Receipt:      ${view.receipt_id}`,
+    `Events:       ${view.events.length}`,
+    `Tests:        ${view.verification.tests.passed} passed, ${view.verification.tests.failed} failed, ${view.verification.tests.skipped} skipped`,
     "",
     "Files:",
     ...view.files.map((file) => `  ${file.change.padEnd(8)} ${file.path}${

@@ -297,7 +297,7 @@ test("finalization binds pull request evidence and changes only allowlisted fiel
       now: () => new Date("2026-07-18T00:00:00Z"),
     });
     const finalized = JSON.parse(await readFile(join(fixture.root, outputPath), "utf8"));
-    assert.equal(output, `Finalized AgentReceipt successfully.\nOutput: ${outputPath}\n`);
+    assert.equal(output, `Finalized AgentReceipt successfully.\nVerification: passed\nOutput: ${outputPath}\n`);
     assert.equal(finalized.repository.binding_status, "finalized");
     assert.equal(finalized.repository.capture_start_sha, fixture.captureStart);
     assert.equal(finalized.repository.capture_end_sha, fixture.captureStart);
