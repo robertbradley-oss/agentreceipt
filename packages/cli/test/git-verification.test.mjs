@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -186,6 +186,80 @@ async function rejectsCode(promise, code) {
     (error) => error instanceof FinalizationError && error.code === code,
   );
 }
+
+test("repository snapshots preserve branch identity, detached HEAD and private storage boundaries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agentreceipt-snapshot-"));
+  try {
+    await git(root, ["init", "-b", "topic/preview"]);
+    await git(root, ["config", "user.email", "agentreceipt@example.invalid"]);
+    await git(root, ["config", "user.name", "AgentReceipt Test"]);
+    await assert.rejects(readRepository(root), /Could not inspect the Git repository safely/);
+
+    await writeFile(join(root, "source.txt"), "data\n");
+    await git(root, ["add", "."]);
+    await git(root, ["commit", "-m", "base"]);
+    const head = await git(root, ["rev-parse", "HEAD"]);
+    const local = await readRepository(root);
+    assert.equal(local.owner, "local");
+    assert.equal(local.limitations.length, 1);
+    await git(root, ["remote", "add", "origin", "https://github.com/example/preview.git"]);
+    await mkdir(join(root, ".agentreceipt"));
+    await writeFile(join(root, ".agentreceipt", "private.json"), "{}\n");
+    const snapshot = await readRepository(join(root, ".agentreceipt"));
+    assert.deepEqual(snapshot, {
+      root: local.root, owner: "example", name: "preview", branch: "topic/preview",
+      headSha: head, isClean: true, limitations: [],
+    });
+
+    await git(root, ["checkout", "--detach", head]);
+    assert.deepEqual(await readRepository(root), { ...snapshot, branch: "detached-head" });
+    await git(root, ["checkout", "-b", "(detached)"]);
+    assert.deepEqual(await readRepository(root), { ...snapshot, branch: "(detached)" });
+
+    const lookalike = join(root, ".agentreceipt-other");
+    await writeFile(lookalike, "untracked\n");
+    assert.equal((await readRepository(root)).isClean, false);
+    await rm(lookalike);
+    await git(root, ["add", ".agentreceipt/private.json"]);
+    assert.equal((await readRepository(root)).isClean, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a rename with a header-like original path cannot alter snapshot identity", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agentreceipt-rename-"));
+  try {
+    await git(root, ["init", "-b", "main"]);
+    await writeFile(join(root, "# branch.head example"), "data\n");
+    await git(root, ["add", "."]);
+    await git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"]);
+    const before = await readRepository(root);
+    await git(root, ["mv", "# branch.head example", "other name.txt"]);
+    assert.deepEqual(await readRepository(root), { ...before, isClean: false });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a large tracked change set still yields a dirty repository snapshot", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agentreceipt-large-status-"));
+  try {
+    await git(root, ["init", "-b", "main"]);
+    await writeFile(join(root, "contract.txt"), "data\n");
+    await git(root, ["add", "contract.txt"]);
+    await git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"]);
+    // Populate just the index. The missing files generate over 1 MiB of porcelain v2 records.
+    const oid = await git(root, ["rev-parse", "HEAD:contract.txt"]);
+    const entries = Array.from({ length: 10_000 }, (_, i) => "100644 " + oid + "\tfile-" + i + ".txt\n");
+    execFileSync("git", ["update-index", "--index-info"], { cwd: root, input: entries.join(""), windowsHide: true });
+    const snapshot = await readRepository(root);
+    assert.equal(snapshot.headSha, await git(root, ["rev-parse", "HEAD"]));
+    assert.equal(snapshot.isClean, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("Git evidence is collected independently from a clean base commit", async () => {
   const root = await mkdtemp(join(tmpdir(), "agentreceipt-git-test-"));
