@@ -12,10 +12,12 @@ import type {
   ValidationCheck,
   ValidationOptions,
   ValidationReport,
+  VerificationStatus,
 } from "./types.js";
 
 interface ReceiptShape {
   capture: { status: "complete_for_declared_surface" | "partial" | "failed" };
+  verification: { status: VerificationStatus };
   integrity?: { content_digest?: string };
   privacy: { capture_level: string; raw_content_included: boolean };
   repository: {
@@ -102,6 +104,7 @@ export function validateLoadedReceipt(
     return {
       passed: false,
       failureCode: "schema_invalid",
+      verificationStatus: "unavailable",
       checks: [
         check("schema", "fail", "Receipt structure or semantics are invalid."),
         ...CHECK_NAMES.slice(1).map((name) => check(name, "not_run", "Not run because schema validation failed.")),
@@ -176,11 +179,9 @@ export function validateLoadedReceipt(
   checks.push(check("capture_completeness", completenessStatus, completenessReason));
 
   const passed = privacyPassed && integrityPassed && finalizationPassed && bindingPassed && completenessPassed;
-  return {
-    passed,
-    checks,
-    ...(passed ? {} : { failureCode: "receipt_validation_failed" }),
-  };
+  return passed
+    ? { passed: true, checks, verificationStatus: receipt.verification.status }
+    : { passed: false, checks, failureCode: "receipt_validation_failed", verificationStatus: "unavailable" };
 }
 
 export async function executeValidation(options: ValidationOptions): Promise<ValidationReport> {
@@ -196,12 +197,14 @@ export async function executeValidation(options: ValidationOptions): Promise<Val
       return {
         passed: false,
         failureCode: error.code,
+        verificationStatus: "unavailable",
         checks: CHECK_NAMES.map((name) => check(name, "not_run", "Receipt loading failed safely.")),
       };
     }
     return {
       passed: false,
       failureCode: "internal_error",
+      verificationStatus: "unavailable",
       checks: CHECK_NAMES.map((name) => check(name, "not_run", "Validation could not be completed safely.")),
     };
   }

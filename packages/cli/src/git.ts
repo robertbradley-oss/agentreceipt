@@ -8,6 +8,8 @@ import { CliError } from "./errors.js";
 import type { RepositoryFileChange, RepositorySnapshot } from "./types.js";
 
 const execFileAsync = promisify(execFile);
+// Porcelain v2 adds modes and two full object IDs to each tracked path. Keep the larger allowance local to status.
+const MAX_STATUS_BYTES = 32 * 1024 * 1024;
 
 export function controlledGitEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const controlled: NodeJS.ProcessEnv = {
@@ -23,13 +25,14 @@ export function controlledGitEnvironment(environment: NodeJS.ProcessEnv = proces
   return controlled;
 }
 
-async function runGitRaw(cwd: string, args: string[]): Promise<string> {
+async function runGitRaw(cwd: string, args: string[], maxBuffer = 1024 * 1024): Promise<string> {
   const gitExecutable = process.env.AGENTRECEIPT_GIT_PATH ?? "git";
 
   try {
     const { stdout } = await execFileAsync(gitExecutable, args, {
       cwd,
       encoding: "utf8",
+      maxBuffer,
       windowsHide: true,
       env: controlledGitEnvironment(),
     });
@@ -252,22 +255,43 @@ async function enrichChange(
   };
 }
 
-function worktreeIsClean(raw: string): boolean {
-  const fields = raw.split("\0");
-  let index = 0;
-  while (index < fields.length && fields[index]) {
-    const record = fields[index++]!;
-    const status = record.slice(0, 2);
-    const path = record.slice(3);
-    if (status.includes("R") || status.includes("C")) {
-      index += 1;
-    }
-    if (status === "??" && isAgentReceiptStorage(path)) {
+async function readRepositoryStatus(root: string): Promise<Pick<RepositorySnapshot, "headSha" | "branch" | "isClean">> {
+  const raw = await runGitRaw(root, [
+    "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-z", "--untracked-files=all",
+  ], MAX_STATUS_BYTES);
+  if (!raw.endsWith("\0")) throw new CliError("Could not inspect the Git repository safely.");
+
+  let headSha = "";
+  let branch = "";
+  let isClean = true;
+  // Read only as far as the first non-private change, even in a large working tree.
+  for (let start = 0; start < raw.length;) {
+    const end = raw.indexOf("\0", start);
+    const record = raw.slice(start, end);
+    start = end + 1;
+    if (record.startsWith("# branch.oid ")) {
+      headSha = record.slice("# branch.oid ".length);
+    } else if (record.startsWith("# branch.head ")) {
+      branch = record.slice("# branch.head ".length);
+    } else if (record.startsWith("# ")) {
+      continue; // Optional headers such as upstream and stash counts.
+    } else if (record.startsWith("? ") && isAgentReceiptStorage(record.slice(2))) {
       continue;
+    } else {
+      // A rename's next field is a raw filename, which could itself look like a header.
+      isClean = false;
+      break;
     }
-    return false;
   }
-  return true;
+  // An unborn branch has an "(initial)" marker instead of a commit to bind the receipt to.
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(headSha) || !branch) {
+    throw new CliError("Could not inspect the Git repository safely.");
+  }
+  if (branch === "(detached)") {
+    // Git also allows a branch literally named "(detached)".
+    branch = (await runGit(root, ["branch", "--show-current"])) || "detached-head";
+  }
+  return { headSha, branch, isClean };
 }
 
 function parseGitHubRemote(remote: string): { owner: string; name: string } | undefined {
@@ -284,12 +308,8 @@ function parseGitHubRemote(remote: string): { owner: string; name: string } | un
 
 export async function readRepository(cwd: string): Promise<RepositorySnapshot> {
   const root = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
-  const headSha = await runGit(root, ["rev-parse", "HEAD"]);
-  const branch = (await runGit(root, ["branch", "--show-current"])) || "detached-head";
+  const { headSha, branch, isClean } = await readRepositoryStatus(root);
   const limitations: string[] = [];
-  const isClean = worktreeIsClean(
-    await runGitRaw(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-  );
   let remote = "";
 
   try {

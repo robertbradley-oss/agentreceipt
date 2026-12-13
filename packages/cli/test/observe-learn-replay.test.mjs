@@ -185,6 +185,7 @@ if (process.argv.includes("--version")) {
       "replay", recipePath, "--dry-run", "--param", "INPUT_FILE=input.txt",
     ], dependencies);
     assert.match(dryRunOutput, /without executing actions/);
+    assert.doesNotMatch(dryRunOutput, /Verification:/);
     assert.deepEqual(await readdir(receiptDirectory), beforeDryRun);
 
     const tamperedRecipe = structuredClone(recipe);
@@ -200,6 +201,7 @@ if (process.argv.includes("--version")) {
     const replayOutput = await executeCli([
       "replay", recipePath, "--param", "INPUT_FILE=input.txt",
     ], dependencies);
+    assert.match(replayOutput, /^Verification: passed$/m);
     const replayReceiptPath = outputPath(replayOutput, "Receipt");
     const replayReceipt = JSON.parse(await readFile(replayReceiptPath, "utf8"));
     assert.equal(validateReceipt(replayReceipt).valid, true);

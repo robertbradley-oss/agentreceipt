@@ -14,11 +14,13 @@ export interface ValidationCheck {
   reason: string;
 }
 
-export interface ValidationReport {
-  passed: boolean;
-  checks: ValidationCheck[];
-  failureCode?: string;
-}
+export type VerificationStatus = "passed" | "failed" | "partial" | "not_run";
+
+// Only accepted receipts can supply a recorded result to downstream steps.
+export type ValidationReport = { checks: ValidationCheck[] } & (
+  | { passed: true; verificationStatus: VerificationStatus }
+  | { passed: false; failureCode: string; verificationStatus: "unavailable" }
+);
 
 export interface GitHubBinding {
   owner: string;

@@ -20,6 +20,30 @@ A passing workflow means the receipt is structurally valid, passes a high-confid
 
 It does **not** prove code quality, prove every agent action was observed, independently verify every statement, provide cryptographic attestation, or make the receipt tamper-proof. An unsigned digest is an internal consistency check, not external authentication. Even a fully observed run is described as **complete for declared surface**, never complete capture of Codex.
 
+### Did the recorded check pass?
+
+A receipt can be valid even when the command it records failed. For example, if `--verify` exits with code 7, the CLI can save the receipt and exit with code 0. Look for **Verification** in the CLI output or read `verification.status` from `agentreceipt inspect --json`.
+
+The Action reports **Receipt validation** and **Recorded verification** separately. It warns when an accepted receipt records a result other than `passed`. The Action never reruns the command.
+
+| Action output | Values |
+| --- | --- |
+| `result` | `pass` or `fail` for receipt validation |
+| `verification-status` | `passed`, `failed`, `partial` or `not_run` for an accepted receipt, and `unavailable` if validation fails |
+
+To require a recorded pass, use these steps after finalization. Keep your regular CI tests for independent confirmation.
+
+```yaml
+- name: Validate the receipt
+  id: receipt
+  uses: ./packages/github-action
+  with:
+    receipt-path: .agentreceipt/finalized/receipt.json
+- name: Require a recorded pass
+  if: steps.receipt.outputs['verification-status'] != 'passed'
+  run: exit 1
+```
+
 ## Install and develop
 
 Requirements: Node.js 20 or newer, pnpm 10 or newer, Git, and the Codex CLI for real captures.

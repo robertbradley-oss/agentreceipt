@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -76,6 +77,58 @@ test("a valid, bound, complete receipt passes every check", async () => {
   });
 });
 
+test("receipt validation is separate from each recorded verification status", async () => {
+  for (const status of ["passed", "failed", "partial", "not_run"]) {
+    const receipt = await fixture();
+    receipt.verification.status = status;
+    receipt.integrity.content_digest = computeReceiptContentDigest(receipt);
+    const report = validateLoadedReceipt(receipt, binding, false);
+    assert.equal(report.passed, true);
+    assert.equal(report.verificationStatus, status);
+    const summary = renderSafeSummary(report);
+    assert.ok(summary.includes("**Receipt validation: PASS**"));
+    assert.ok(summary.includes(`**Recorded verification: ${status.replace("_", " ").toUpperCase()}**`));
+    assert.ok(!summary.includes(receipt.task.title));
+  }
+});
+
+test("the Action warns about a recorded failure and withholds results from rejected receipts", async () => {
+  await withWorkspace(async ({ workspace }) => {
+    const receipt = await fixture();
+    receipt.verification.status = "failed";
+    receipt.integrity.content_digest = computeReceiptContentDigest(receipt);
+    const event = join(workspace, "event.json");
+    const output = join(workspace, "output.txt");
+    await writeFile(event, JSON.stringify({ pull_request: { head: { sha: HEAD }, base: { sha: BASE } } }));
+
+    for (const tampered of [false, true]) {
+      if (tampered) receipt.verification.status = "passed";
+      await writeReceipt(workspace, receipt);
+      await writeFile(output, "");
+      const run = spawnSync(process.execPath, [join(testDirectory, "../dist/src/index.js")], {
+        encoding: "utf8",
+        env: {
+          GITHUB_WORKSPACE: workspace,
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_EVENT_PATH: event,
+          GITHUB_REPOSITORY: "example/api-service",
+          GITHUB_SHA: HEAD,
+          GITHUB_OUTPUT: output,
+          "INPUT_RECEIPT-PATH": "receipt.json",
+        },
+      });
+      assert.equal(run.status, tampered ? 1 : 0, run.stderr);
+      const outputs = await readFile(output, "utf8");
+      assert.match(outputs, tampered ? /result<<[^\n]+\nfail\r?\n/ : /result<<[^\n]+\npass\r?\n/);
+      assert.match(outputs, tampered
+        ? /verification-status<<[^\n]+\nunavailable\r?\n/
+        : /verification-status<<[^\n]+\nfailed\r?\n/);
+      if (!tampered) assert.match(run.stdout, /::warning::Recorded verification: failed/);
+      assert.ok(!run.stdout.includes(receipt.task.title));
+    }
+  });
+});
+
 test("a finalized replay receipt with digest-only binding passes shared validation", async () => {
   const receipt = await fixture();
   receipt.capture.adapter = "agentreceipt-replay";
@@ -110,6 +163,8 @@ test("content tampering is rejected by independent digest verification", async (
   const report = validateLoadedReceipt(receipt, binding, false);
   assert.equal(report.passed, false);
   assert.equal(report.checks.find((entry) => entry.name === "integrity")?.status, "fail");
+  assert.equal(report.verificationStatus, "unavailable");
+  assert.match(renderSafeSummary(report), /Recorded verification: UNAVAILABLE/);
 });
 
 test("malformed and oversized receipt files fail with safe codes", async () => {
@@ -122,6 +177,7 @@ test("malformed and oversized receipt files fail with safe codes", async () => {
       binding,
     });
     assert.equal(malformed.failureCode, "malformed_json");
+    assert.equal(malformed.verificationStatus, "unavailable");
     assert.equal(JSON.stringify(malformed).includes("secret-do-not-print"), false);
 
     await writeFile(join(workspace, "receipt.json"), "x".repeat(65), "utf8");
@@ -190,10 +246,12 @@ test("partial capture is opt-in and failed capture is never accepted", async () 
   const rejected = validateLoadedReceipt(partial, binding, false);
   assert.equal(rejected.passed, false);
   assert.equal(rejected.checks.at(-1)?.status, "fail");
+  assert.equal(rejected.verificationStatus, "unavailable");
 
   const accepted = validateLoadedReceipt(partial, binding, true);
   assert.equal(accepted.passed, true);
   assert.equal(accepted.checks.at(-1)?.status, "warning");
+  assert.equal(accepted.verificationStatus, "passed");
 
   const failed = await fixture();
   failed.capture.status = "failed";
@@ -210,6 +268,7 @@ test("credential-like content fails privately and never enters the summary", asy
   const report = validateLoadedReceipt(receipt, binding, false);
   const summary = renderSafeSummary(report);
   assert.equal(report.checks.find((entry) => entry.name === "privacy")?.status, "fail");
+  assert.equal(report.verificationStatus, "unavailable");
   assert.equal(JSON.stringify(report).includes(secret), false);
   assert.equal(summary.includes(secret), false);
   assert.equal(summary.includes(receipt.task.title), false);

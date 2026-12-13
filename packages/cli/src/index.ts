@@ -12,7 +12,7 @@ import { parseArguments, rejectUnknownOptions, stringOption, stringOptions } fro
 import { createCodexReceipt } from "./codex.js";
 import { CliError } from "./errors.js";
 import { FinalizationError, finalizeReceipt, shouldWarnForAcceptedPartial } from "./finalize.js";
-import { formatReceipt } from "./format.js";
+import { formatReceipt, formatVerification } from "./format.js";
 import {
   hashRepositoryFile,
   isTrackedRepositoryFile,
@@ -68,6 +68,9 @@ Commands:
 The start/finish workflow remains simulated. The codex command requires a clean Git worktree,
 discards prompts, messages, reasoning, commands, and command output before persistence, and
 never claims capture beyond the wrapped Codex JSONL surface.
+
+The CLI can save a receipt even when the recorded check fails. Read the Verification
+line or use inspect --json to check verification.status.
 `;
 
 function defaultDependencies(): CliDependencies {
@@ -257,7 +260,7 @@ async function finishCommand(
 
   return [
     "Finished the simulated AgentReceipt recording.",
-    `Result: ${result}`,
+    formatVerification(receipt),
     `Receipt: ${receiptPath}`,
     "Run `agentreceipt inspect` to view the summary.",
     "",
@@ -453,6 +456,7 @@ async function codexCommand(
   return [
     "Captured a wrapped Codex AgentReceipt.",
     `Capture: ${view.capture.status.replaceAll("_", " ")}`,
+    formatVerification(receipt),
     `Receipt: ${receiptPath}`,
     ...(capsulePath ? [`Private capsule: ${capsulePath}`] : []),
     "Run `agentreceipt inspect` to view the evidence and limitations.",
@@ -554,6 +558,7 @@ async function replayCommand(
   }
   return [
     "Executed one guarded read-only AgentReceipt replay.",
+    ...(result.receipt ? [formatVerification(result.receipt)] : []),
     `Receipt: ${result.receiptPath}`,
     "",
   ].join("\n");
@@ -590,6 +595,7 @@ async function finalizeCommand(
 
   return [
     "Finalized AgentReceipt successfully.",
+    formatVerification(result.receipt),
     `Output: ${result.outputPath}`,
     ...(shouldWarnForAcceptedPartial(result.receipt, allowPartialOption === true)
       ? ["Warning: partial capture was explicitly accepted."]

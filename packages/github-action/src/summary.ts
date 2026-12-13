@@ -28,7 +28,11 @@ export function renderSafeSummary(report: ValidationReport): string {
   return [
     "# AgentReceipt validation",
     "",
-    `**Result: ${report.passed ? "PASS" : "FAIL"}**`,
+    `**Receipt validation: ${report.passed ? "PASS" : "FAIL"}**`,
+    "",
+    `**Recorded verification: ${report.verificationStatus.replace("_", " ").toUpperCase()}**`,
+    "",
+    "The Action checks the receipt. It does not rerun the recorded checks.",
     "",
     "| Check | Status | Safe result |",
     "| --- | --- | --- |",

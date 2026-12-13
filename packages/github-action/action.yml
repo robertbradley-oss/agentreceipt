@@ -13,7 +13,9 @@ inputs:
 
 outputs:
   result:
-    description: pass or fail
+    description: Receipt validation only (pass or fail).
+  verification-status:
+    description: Recorded verification (passed, failed, partial, or not_run). Returns unavailable if receipt validation fails.
 
 runs:
   using: node20
