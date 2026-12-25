@@ -83,6 +83,19 @@ test("malformed or unbounded private diagnostics collapse to one fixed category"
   assert.equal(isSafeCaptureDiagnosticClassification(PRIVATE_CANARY), false);
 });
 
+test("the CLI cannot opt into printing a private capture classification", async () => {
+  assert.doesNotMatch(await executeCli(["--help"]), /--diagnose/);
+  let started = false;
+  await assert.rejects(executeCli([
+    "codex", "--title", "Safe diagnostic", "--prompt", PRIVATE_CANARY,
+    "--capsule", "--verify-file", "input.txt", "--diagnose",
+  ], {
+    readRepository: async () => { started = true; throw new Error(PRIVATE_CANARY); },
+    runCodexCaptureWithPrivateProjection: async () => { started = true; throw new Error(PRIVATE_CANARY); },
+  }), { exitCode: 2, message: "Unknown option." });
+  assert.equal(started, false);
+});
+
 test("instrumented CLI callback receives one safe category without changing the fixed failure", async () => {
   const root = await mkdtemp(join(tmpdir(), "agentreceipt-safe-diagnostic-"));
   const repository = join(root, "repository");
@@ -125,6 +138,7 @@ test("instrumented CLI callback receives one safe category without changing the 
         },
       }),
       (error) => error?.code === "capsule_ineligible"
+        && error.message === "Observe, learn, or replay input failed safely (capsule_ineligible)."
         && !error.message.includes(PRIVATE_CANARY)
         && !error.message.includes(promptCanary),
     );
