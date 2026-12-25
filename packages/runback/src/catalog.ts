@@ -31,6 +31,8 @@ interface CatalogOptions {
 
 export class ComponentCatalog {
   readonly #entries = new Map<string, CatalogComponent>();
+  readonly #candidateKeys = new Map<string, Set<string>>();
+  readonly #evidenceSummaries = new Map<string, EvidenceSummary>();
   readonly #receiptOwners = new Map<string, string>();
   readonly #housekeeper: Housekeeper;
   readonly #now: () => Date;
@@ -43,6 +45,16 @@ export class ComponentCatalog {
 
   mergeSnapshot(snapshot: CatalogSnapshot): void {
     this.#loadSnapshot(snapshot);
+  }
+
+  #index(entry: CatalogComponent): void {
+    for (const capability of [entry.capability, ...entry.aliases]) {
+      const key = `${entry.function}\0${capability}`;
+      const candidates = this.#candidateKeys.get(key) ?? new Set<string>();
+      candidates.add(entry.key);
+      this.#candidateKeys.set(key, candidates);
+    }
+    this.#evidenceSummaries.delete(entry.key);
   }
 
   #loadSnapshot(snapshot: CatalogSnapshot): void {
@@ -113,6 +125,7 @@ export class ComponentCatalog {
         current.createdAt = current.createdAt < receipt.observedAt ? current.createdAt : receipt.observedAt;
         current.updatedAt = current.updatedAt > receipt.observedAt ? current.updatedAt : receipt.observedAt;
         current.aliases = unique([...current.aliases, ...profile.aliases]);
+        this.#index(current);
         this.#receiptOwners.set(receipt.id, profile.key);
         accepted.push(current.id);
         return;
@@ -124,6 +137,7 @@ export class ComponentCatalog {
         evidence: [receipt],
       };
       this.#entries.set(profile.key, entry);
+      this.#index(entry);
       this.#receiptOwners.set(receipt.id, profile.key);
       accepted.push(entry.id);
     });
@@ -149,6 +163,7 @@ export class ComponentCatalog {
     entry.evidence.push(normalized);
     entry.createdAt = entry.createdAt < normalized.observedAt ? entry.createdAt : normalized.observedAt;
     entry.updatedAt = entry.updatedAt > normalized.observedAt ? entry.updatedAt : normalized.observedAt;
+    this.#evidenceSummaries.delete(entry.key);
     this.#receiptOwners.set(normalized.id, entry.key);
   }
 
@@ -161,10 +176,23 @@ export class ComponentCatalog {
 
   rank(need: FunctionalNeed | NormalizedNeed, policy: ScoringPolicy = {}): RankedComponent[] {
     const normalizedNeed = normalizeNeed(need);
-    return this.components(normalizedNeed.function)
-      .map((component) => scoreComponent(component, normalizedNeed, policy, this.#now()))
+    const keys = new Set<string>();
+    for (const capability of [normalizedNeed.capability, ...normalizedNeed.aliases]) {
+      for (const key of this.#candidateKeys.get(`${normalizedNeed.function}\0${capability}`) ?? []) keys.add(key);
+    }
+    const now = this.#now();
+    return [...keys].map((key) => {
+      const component = this.#entries.get(key)!;
+      let summary = this.#evidenceSummaries.get(key);
+      if (!summary) {
+        summary = summarizeEvidence(component);
+        this.#evidenceSummaries.set(key, summary);
+      }
+      return scoreWithEvidence(component, normalizedNeed, policy, now, summary);
+    })
       .filter((candidate): candidate is RankedComponent => candidate !== null)
-      .sort((left, right) => right.score - left.score || left.component.id.localeCompare(right.component.id));
+      .sort((left, right) => right.score - left.score || left.component.id.localeCompare(right.component.id))
+      .map((candidate) => ({ ...candidate, component: structuredClone(candidate.component) }));
   }
 
   snapshot(): CatalogSnapshot {
@@ -212,11 +240,40 @@ export function normalizeNeed(need: FunctionalNeed | NormalizedNeed): Normalized
   return normalized;
 }
 
+interface EvidenceSummary {
+  attempts: number;
+  successes: number;
+  distinctTraces: number;
+}
+
+function summarizeEvidence(component: CatalogComponent): EvidenceSummary {
+  let attempts = 0;
+  let successes = 0;
+  const traces = new Set<string>();
+  for (const receipt of component.evidence) {
+    if (receipt.outcome === "blocked") continue;
+    attempts++;
+    if (receipt.outcome === "success") successes++;
+    traces.add(receipt.traceRef);
+  }
+  return { attempts, successes, distinctTraces: traces.size };
+}
+
 export function scoreComponent(
   component: CatalogComponent,
   need: NormalizedNeed,
   policy: ScoringPolicy,
   now: Date = new Date(),
+): RankedComponent | null {
+  return scoreWithEvidence(component, need, policy, now);
+}
+
+function scoreWithEvidence(
+  component: CatalogComponent,
+  need: NormalizedNeed,
+  policy: ScoringPolicy,
+  now: Date,
+  summary?: EvidenceSummary,
 ): RankedComponent | null {
   const capabilityExact = component.capability === need.capability;
   const capabilityAlias = component.aliases.includes(need.capability)
@@ -234,14 +291,11 @@ export function scoreComponent(
     return null;
   }
 
-  const attempts = component.evidence.filter((receipt) => receipt.outcome !== "blocked").length;
-  const successes = component.evidence.filter((receipt) => receipt.outcome === "success").length;
+  const { attempts, successes, distinctTraces } = summary ?? summarizeEvidence(component);
   if (successes === 0) return null;
   const posteriorSuccess = (successes + 1) / (attempts + 2);
   const confidence = 1 - Math.exp(-attempts / 4);
   const reliability = posteriorSuccess * (0.6 + 0.4 * confidence);
-  const attemptedEvidence = component.evidence.filter((receipt) => receipt.outcome !== "blocked");
-  const distinctTraces = new Set(attemptedEvidence.map((receipt) => receipt.traceRef)).size;
   const evidenceDiversity = clamp(distinctTraces / 5);
   const updatedAt = new Date(component.updatedAt).getTime();
   const ageDays = Number.isNaN(updatedAt) ? Number.POSITIVE_INFINITY : Math.max(0, (now.getTime() - updatedAt) / 86_400_000);
