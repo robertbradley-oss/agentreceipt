@@ -136,14 +136,14 @@ async function hashWorkingTreeFile(root: string, repositoryPath: string): Promis
   const candidateStats = await lstat(candidatePath);
   const candidateRealPath = await realpath(candidatePath);
 
-  if (candidateStats.isSymbolicLink() || !candidateStats.isFile() || !pathIsWithin(rootRealPath, candidateRealPath)) {
+  if (candidateStats.isSymbolicLink() || !candidateStats.isFile() || candidateStats.nlink !== 1 || !pathIsWithin(rootRealPath, candidateRealPath)) {
     throw new CliError("A changed file could not be hashed safely.");
   }
 
   const handle = await open(candidateRealPath, "r");
   try {
     const openedStats = await handle.stat();
-    if (!openedStats.isFile()) {
+    if (!openedStats.isFile() || openedStats.nlink !== 1 || openedStats.dev !== candidateStats.dev || openedStats.ino !== candidateStats.ino) {
       throw new CliError("A changed file could not be hashed safely.");
     }
 
@@ -176,6 +176,37 @@ export async function isTrackedRepositoryFile(root: string, repositoryPath: stri
   } catch {
     return false;
   }
+}
+
+/** Bounded argv batches avoid a Git launch per file; exact output matching rejects directories and missing entries. */
+export async function areTrackedRepositoryFiles(root: string, repositoryPaths: readonly string[]): Promise<boolean> {
+  try {
+    const paths = [...new Set(repositoryPaths.map(safeRepositoryPath))];
+    if (paths.length === 0 || paths.some((path) => path.length > 6000)) return false;
+    const batches: string[][] = [];
+    let batch: string[] = [];
+    let characters = 0;
+    for (const path of paths) {
+      // Include quotes/separators in the budget, safely below Windows' command-line limit.
+      const size = path.length + 3;
+      if (batch.length && characters + size > 6000) {
+        batches.push(batch);
+        batch = [];
+        characters = 0;
+      }
+      batch.push(path);
+      characters += size;
+    }
+    if (batch.length) batches.push(batch);
+    for (const paths of batches) {
+      const output = await runGitRaw(root, ["--literal-pathspecs", "ls-files", "--error-unmatch", "-z", "--", ...paths]);
+      if (!output.endsWith("\0")) return false;
+      const returned = output.slice(0, -1).split("\0");
+      const expected = new Set(paths);
+      if (returned.length !== expected.size || new Set(returned).size !== expected.size || returned.some((path) => !expected.has(path))) return false;
+    }
+    return true;
+  } catch { return false; }
 }
 
 export async function readGitExecutableVersion(root: string): Promise<string> {

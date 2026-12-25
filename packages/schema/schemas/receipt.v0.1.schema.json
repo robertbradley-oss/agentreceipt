@@ -86,6 +86,43 @@
   "allOf": [
     {
       "if": {
+        "properties": {
+          "events": {
+            "type": "array",
+            "contains": {
+              "type": "object",
+              "properties": { "details": { "type": "object", "required": ["hash_batch"] } },
+              "required": ["details"]
+            }
+          }
+        },
+        "required": ["events"]
+      },
+      "then": {
+        "required": ["extensions"],
+        "properties": {
+          "extensions": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dev.agentreceipt.recipe-replay"],
+            "properties": {
+              "dev.agentreceipt.recipe-replay": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["recipe_digest", "source_receipt_content_digest", "mode"],
+                "properties": {
+                  "recipe_digest": { "$ref": "#/$defs/digest" },
+                  "source_receipt_content_digest": { "$ref": "#/$defs/digest" },
+                  "mode": { "const": "executed" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
         "type": "object",
         "properties": {
           "repository": {
@@ -162,6 +199,19 @@
     }
   ],
   "$defs": {
+    "hashBatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation", "requested_steps", "observed_output_records", "process_started", "outcome"],
+      "properties": {
+        "version": { "const": 1 },
+        "operation": { "const": "git_hash_object_stdin_paths" },
+        "requested_steps": { "type": "integer", "minimum": 2, "maximum": 100 },
+        "observed_output_records": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "process_started": { "type": "boolean" },
+        "outcome": { "enum": ["completed", "process_failed", "timed_out", "spawn_failed", "invalid_output"] }
+      }
+    },
     "timestamp": {
       "type": "string",
       "format": "date-time"
@@ -355,7 +405,7 @@
         },
         "surface": {
           "type": "string",
-          "enum": ["simulator", "codex_exec_jsonl", "agentreceipt_recipe_replay"]
+          "enum": ["simulator", "codex_exec_jsonl", "agentreceipt_recipe_replay", "agentreceipt_direct_process"]
         },
         "status": {
           "type": "string",
@@ -546,6 +596,7 @@
         "exit_code": {
           "type": "integer"
         },
+        "hash_batch": { "$ref": "#/$defs/hashBatch" },
         "output_digest": {
           "$ref": "#/$defs/digest"
         },

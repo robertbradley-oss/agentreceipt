@@ -43,22 +43,37 @@ function pathIsWithin(parent: string, candidate: string): boolean {
   return child === "" || (!child.startsWith("..") && !isAbsolute(child));
 }
 
-async function assertSafeExistingDirectories(rootRealPath: string, targetDirectory: string): Promise<void> {
+async function assertSafeExistingDirectories(rootRealPath: string, targetDirectory: string, allowMissing = false): Promise<void> {
   const relativeTarget = relative(rootRealPath, targetDirectory);
   if (!pathIsWithin(rootRealPath, targetDirectory)) throw new PrivateArtifactError("unsafe_private_path");
 
   let current = rootRealPath;
   for (const part of relativeTarget.split(sep).filter(Boolean)) {
     current = resolve(current, part);
-    const stats = await lstat(current).catch(() => {
+    const stats = await lstat(current).catch((error: NodeJS.ErrnoException) => {
+      if (allowMissing && error.code === "ENOENT") return undefined;
       throw new PrivateArtifactError("unsafe_private_path");
     });
+    if (!stats) return;
     const currentRealPath = await realpath(current).catch(() => {
       throw new PrivateArtifactError("unsafe_private_path");
     });
     if (stats.isSymbolicLink() || !stats.isDirectory() || !pathIsWithin(rootRealPath, currentRealPath)) {
       throw new PrivateArtifactError("unsafe_private_path");
     }
+  }
+}
+
+/** Check the shared store before a read-only run can advance latest.json or create any directories. */
+export async function assertReadOnlyStorage(root: string, mode: "observe" | "replay"): Promise<void> {
+  const base = await realpath(root).catch(() => { throw new PrivateArtifactError("unsafe_private_path"); });
+  if (await gitExit(base, ["check-ignore", "-q", "--", ".agentreceipt/"]) !== 0
+      || await gitText(base, ["ls-files", "-z", "--", ".agentreceipt"]) !== "") {
+    throw new CliError("Observe and replay require an ignored, untracked .agentreceipt/ directory.");
+  }
+  await assertSafeExistingDirectories(base, resolve(base, ".agentreceipt/receipts"), true);
+  if (mode === "observe") {
+    await assertSafeExistingDirectories(base, resolve(base, directoryFor("capsule")), true);
   }
 }
 
@@ -324,6 +339,7 @@ export async function sourceReceiptDigestExists(
     capture_start_sha: string;
     capture_end_sha: string;
   },
+  expectedSurface: "codex_exec_jsonl" | "agentreceipt_direct_process" = "codex_exec_jsonl",
 ): Promise<boolean> {
   if (!/^sha256:[a-f0-9]{64}$/.test(expectedDigest)) return false;
   const rootRealPath = await realpath(root).catch(() => undefined);
@@ -378,8 +394,8 @@ export async function sourceReceiptDigestExists(
         && receipt.repository.name.toLowerCase() === expectedRepository.name.toLowerCase()
         && receipt.repository.capture_start_sha === expectedRepository.capture_start_sha
         && receipt.repository.capture_end_sha === expectedRepository.capture_end_sha
-        && receipt.capture.adapter === "agentreceipt-codex-exec"
-        && receipt.capture.surface === "codex_exec_jsonl"
+        && receipt.capture.adapter === (expectedSurface === "codex_exec_jsonl" ? "agentreceipt-codex-exec" : "agentreceipt-observe")
+        && receipt.capture.surface === expectedSurface
         && receipt.capture.status === "complete_for_declared_surface"
         && receipt.verification.status === "passed"
       ) return true;

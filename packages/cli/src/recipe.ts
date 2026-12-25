@@ -2,6 +2,7 @@ import type { CodexCaptureResult, CodexPrivateProjection } from "@agentreceipt/c
 
 import { CliError } from "./errors.js";
 import { sha256OmittingIntegrity } from "./json.js";
+import { validProtectedFiles } from "./protected-files.js";
 import type { RepositorySnapshot, VerificationResult } from "./types.js";
 
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
@@ -78,7 +79,7 @@ export interface CapsuleVerificationAction {
 }
 
 export interface PrivateCapsule extends Record<string, unknown> {
-  capsule_version: "0.1";
+  capsule_version: "0.1" | "0.2";
   capsule_id: string;
   created_at: string;
   source_receipt_content_digest: `sha256:${string}`;
@@ -99,6 +100,12 @@ export interface PrivateCapsule extends Record<string, unknown> {
     codex_cli_version: string;
     adapter_version: "0.1.0";
     record_counts: CodexCaptureResult["record_counts"];
+    limitations: string[];
+  } | {
+    surface: "agentreceipt_direct_process";
+    status: "complete_for_declared_surface";
+    terminal_event_received: true;
+    runner_version: "0.1.0";
     limitations: string[];
   };
   parameters: StoredParameter[];
@@ -364,6 +371,23 @@ export function createPrivateCapsule(options: CreateCapsuleOptions): PrivateCaps
   return capsule;
 }
 
+function validCapture(value: unknown, version: unknown): value is Record<string, unknown> {
+  if (!isRecord(value) || value.status !== "complete_for_declared_surface" || value.terminal_event_received !== true) return false;
+  if (version === "0.2") {
+    return exactKeys(value, ["surface", "status", "terminal_event_received", "runner_version", "limitations"])
+      && value.surface === "agentreceipt_direct_process" && value.runner_version === "0.1.0";
+  }
+  return version === "0.1"
+    && exactKeys(value, ["surface", "status", "terminal_event_received", "codex_cli_version", "adapter_version", "record_counts", "limitations"])
+    && value.surface === "codex_exec_jsonl"
+    && typeof value.codex_cli_version === "string" && /^[0-9A-Za-z.+-]{1,100}$/.test(value.codex_cli_version)
+    && value.adapter_version === "0.1.0"
+    && isRecord(value.record_counts)
+    && exactKeys(value.record_counts, ["parsed", "discarded_sensitive", "unknown", "malformed"])
+    && Object.values(value.record_counts).every(nonnegativeInteger)
+    && value.record_counts.unknown === 0 && value.record_counts.malformed === 0;
+}
+
 export function validatePrivateCapsule(value: unknown): asserts value is PrivateCapsule {
   if (!isRecord(value) || containsCredential(value)) {
     throw new RecipeError(containsCredential(value) ? "secret_material_detected" : "capsule_invalid");
@@ -373,7 +397,7 @@ export function validatePrivateCapsule(value: unknown): asserts value is Private
     "capture", "parameters", "actions", "measurements", "integrity",
   ])) throw new RecipeError("capsule_invalid");
   if (
-    value.capsule_version !== "0.1"
+    (value.capsule_version !== "0.1" && value.capsule_version !== "0.2")
     || typeof value.capsule_id !== "string" || !UUID.test(value.capsule_id)
     || !validTimestamp(value.created_at)
     || typeof value.source_receipt_content_digest !== "string" || !DIGEST.test(value.source_receipt_content_digest)
@@ -381,6 +405,9 @@ export function validatePrivateCapsule(value: unknown): asserts value is Private
     || !Array.isArray(value.actions) || value.actions.length < 2
   ) throw new RecipeError("capsule_invalid");
   const parameters = value.parameters as StoredParameter[];
+  if (value.capsule_version === "0.2" && (parameters.length !== 0 || value.actions.length > 101)) {
+    throw new RecipeError("capsule_invalid");
+  }
   if (new Set(parameters.map((parameter) => parameter.name)).size !== parameters.length) {
     throw new RecipeError("capsule_invalid");
   }
@@ -401,25 +428,14 @@ export function validatePrivateCapsule(value: unknown): asserts value is Private
     || repository.capture_start_sha !== repository.capture_end_sha
     || repository.capture_start_sha.length !== (repository.object_format === "sha256" ? 64 : 40)
     || repository.clean_before !== true || repository.clean_after !== true
-    || !isRecord(capture)
-    || !exactKeys(capture, [
-      "surface", "status", "terminal_event_received", "codex_cli_version", "adapter_version", "record_counts", "limitations",
-    ])
-    || capture.surface !== "codex_exec_jsonl" || capture.status !== "complete_for_declared_surface"
-    || capture.terminal_event_received !== true
-    || typeof capture.codex_cli_version !== "string"
-    || !/^[0-9A-Za-z.+-]{1,100}$/.test(capture.codex_cli_version)
-    || capture.adapter_version !== "0.1.0"
-    || !isRecord(capture.record_counts)
-    || !exactKeys(capture.record_counts, ["parsed", "discarded_sensitive", "unknown", "malformed"])
-    || !Object.values(capture.record_counts).every(nonnegativeInteger)
-    || capture.record_counts.unknown !== 0 || capture.record_counts.malformed !== 0
+    || !validCapture(capture, value.capsule_version)
     || !Array.isArray(capture.limitations)
     || !capture.limitations.every((entry) => typeof entry === "string" && entry.length > 0 && entry.length <= 500)
     || !isRecord(measurements)
     || !(exactKeys(measurements, ["elapsed_ms"]) || exactKeys(measurements, ["elapsed_ms", "usage"]))
     || !nonnegativeInteger(measurements.elapsed_ms)
     || (measurements.usage !== undefined && !validUsage(measurements.usage))
+    || (value.capsule_version === "0.2" && measurements.usage !== undefined)
   ) throw new RecipeError("capsule_invalid");
   const secretParameters = parameters
     .filter((parameter): parameter is Extract<StoredParameter, { sensitivity: "secret" }> => parameter.sensitivity === "secret");
@@ -496,6 +512,12 @@ export function validatePrivateCapsule(value: unknown): asserts value is Private
   const last = actions.at(-1);
   const verificationPath = isRecord(last) && typeof last.path === "string" ? last.path : undefined;
   const verificationDigest = isRecord(last) && typeof last.digest === "string" ? last.digest : undefined;
+  if (value.capsule_version === "0.2") {
+    const paths = [...observedFileDigests.keys()];
+    if (paths.length !== actions.length - 1 || !validProtectedFiles(paths) || verificationPath !== paths.at(-1)) {
+      throw new RecipeError("capsule_invalid");
+    }
+  }
   if (
     !isRecord(last)
     || last.kind !== "verification"
@@ -513,6 +535,12 @@ export function validatePrivateCapsule(value: unknown): asserts value is Private
   ) throw new RecipeError("capsule_invalid");
   assertIntegrity(value, "capsule_integrity_mismatch");
 }
+
+export const REPLAY_LIMITATIONS = Object.freeze([
+  "Replay is limited to the versioned read-only direct-process and file-assertion surface.",
+  "A matching digest is internal consistency evidence, not proof of safety, correctness, or general determinism.",
+  "Replay invokes no model and makes no speed or token-benefit claim.",
+]);
 
 export function createRecipe(
   capsule: PrivateCapsule,
@@ -579,11 +607,7 @@ export function createRecipe(
       path: verificationPath,
       digest: verification.digest,
     },
-    limitations: [
-      "Replay is limited to the versioned fixture read-only direct-process and file-assertion surface.",
-      "A matching digest is internal consistency evidence, not proof of safety, correctness, or general determinism.",
-      "Replay invokes no model and makes no speed or token-benefit claim.",
-    ],
+    limitations: [...REPLAY_LIMITATIONS],
   };
   const recipe = {
     ...withoutIntegrity,

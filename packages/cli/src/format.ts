@@ -36,18 +36,14 @@ export function formatVerification(receipt: AgentReceipt): string {
 export function formatReceipt(receipt: AgentReceipt): string {
   const view = receipt as unknown as ReceiptView;
   const simulated = view.capture.source === "simulated";
-  const replay = view.capture.surface === "agentreceipt_recipe_replay";
-  const heading = replay
-    ? view.capture.status === "complete_for_declared_surface"
-      ? "REPLAY RECEIPT - COMPLETE FOR DECLARED SURFACE"
-      : "FAILED REPLAY RECEIPT"
-    : simulated
+  const kind = view.capture.surface === "agentreceipt_direct_process"
+    ? "PROTECTED-FILE OBSERVATION"
+    : view.capture.surface === "agentreceipt_recipe_replay" ? "REPLAY" : "CODEX";
+  const heading = simulated
     ? "SIMULATED RECEIPT — NOT AGENT OBSERVATION"
     : view.capture.status === "complete_for_declared_surface"
-      ? "CODEX RECEIPT — COMPLETE FOR DECLARED SURFACE"
-      : view.capture.status === "failed"
-        ? "FAILED CODEX RECEIPT"
-        : "PARTIAL CODEX RECEIPT";
+      ? `${kind} RECEIPT — COMPLETE FOR DECLARED SURFACE`
+      : `${view.capture.status === "failed" ? "FAILED" : "PARTIAL"} ${kind} RECEIPT`;
   const lines = [
     heading,
     "=".repeat(heading.length),

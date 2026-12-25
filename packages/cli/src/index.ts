@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 
 import {
   runCodexCapture,
@@ -13,6 +13,7 @@ import { createCodexReceipt } from "./codex.js";
 import { CliError } from "./errors.js";
 import { FinalizationError, finalizeReceipt, shouldWarnForAcceptedPartial } from "./finalize.js";
 import { formatReceipt, formatVerification } from "./format.js";
+import { observeFiles } from "./observe.js";
 import {
   hashRepositoryFile,
   isTrackedRepositoryFile,
@@ -22,7 +23,7 @@ import {
 } from "./git.js";
 import { listPrivateJson, readPrivateJson, sourceReceiptDigestExists, writePrivateJson } from "./private-artifacts.js";
 import { createPrivateCapsule, createRecipe, RecipeError, validatePrivateCapsule } from "./recipe.js";
-import { replayRecipe } from "./replay.js";
+import { replayRecipe, ReplayError } from "./replay.js";
 import { createRunbackRelease, planLocalRunback } from "./runback.js";
 import {
   classifyPrivateCapture,
@@ -41,6 +42,7 @@ import {
 } from "./storage.js";
 import type { ActiveSession, CliDependencies } from "./types.js";
 import { runVerification } from "./verification.js";
+import type { ReplayTiming } from "./replay-timing.js";
 
 const helpText = `AgentReceipt CLI
 
@@ -50,7 +52,8 @@ Usage:
   agentreceipt codex --title <title> --prompt <text> [--description <text>] [--sandbox read-only|workspace-write] [--verify <command>]
   agentreceipt codex --title <title> --prompt <text> --capsule --verify-file <path> [--param NAME=VALUE] [--secret-env NAME=SOURCE:TARGET]
   agentreceipt learn <capsule-path>
-  agentreceipt replay <recipe-path> [--dry-run] [--param NAME=VALUE]
+  agentreceipt observe --file <tracked-path> [--file <tracked-path>]
+  agentreceipt replay <recipe-path> [--dry-run] [--param NAME=VALUE] [--timings] [--sequential]
   agentreceipt runback <request.json> [--param NAME=VALUE]
   agentreceipt finalize --input <draft.json> --output <finalized.json> [--allow-partial]
   agentreceipt inspect [receipt.json] [--json]
@@ -60,6 +63,7 @@ Commands:
   finish   Generate and validate a simulated receipt, then archive the session.
   codex    Run one wrapped Codex exec JSONL session and create a privacy-safe receipt.
   learn    Convert one eligible private capsule into a canonical local recipe.
+  observe  Record a baseline for 1 to 100 tracked files without a model.
   replay   Preflight or execute one guarded deterministic read-only recipe.
   runback  Build a component-level rail from all private local evidence releases.
   finalize Bind a committed draft receipt to the checked-out GitHub event head.
@@ -479,7 +483,7 @@ async function learnCommand(
     value.repository.owner.toLowerCase() !== repository.owner.toLowerCase()
     || value.repository.name.toLowerCase() !== repository.name.toLowerCase()
   ) throw new CliError("Capsule repository binding does not match.");
-  if (!await sourceReceiptDigestExists(repository.root, value.source_receipt_content_digest, value.repository)) {
+  if (!await sourceReceiptDigestExists(repository.root, value.source_receipt_content_digest, value.repository, value.capture.surface)) {
     throw new CliError("Capsule source receipt linkage could not be verified.");
   }
   const recipeId = dependencies.randomUUID();
@@ -537,29 +541,39 @@ async function replayCommand(
   parsed: ReturnType<typeof parseArguments>,
   dependencies: CliDependencies,
 ): Promise<string> {
-  rejectUnknownOptions(parsed, ["dry-run", "param"]);
+  rejectUnknownOptions(parsed, ["dry-run", "param", "timings", "sequential"]);
   if (parsed.positionals.length !== 1) throw new CliError("replay requires one recipe path.", 2);
+  const showTimings = booleanOption(parsed, "timings");
+  let timing: ReplayTiming | undefined;
+  const timingOutput = () => showTimings && timing ? [`Replay timings (ms): ${JSON.stringify(timing)}`] : [];
   const result = await replayRecipe({
     cwd: dependencies.cwd,
     recipePath: parsed.positionals[0]!,
     dryRun: booleanOption(parsed, "dry-run"),
+    execution: booleanOption(parsed, "sequential") ? "sequential" : "auto",
     parameters: replayParameters(stringOptions(parsed, "param")),
     environment: dependencies.environment,
     now: dependencies.now,
     randomUUID: dependencies.randomUUID,
+    ...(showTimings ? { onTiming: (value: ReplayTiming) => { timing = value; } } : {}),
   });
   if (result.dryRun) {
     return [
       "Replay dry run passed without executing actions.",
       `Read-only steps: ${result.stepCount}`,
+      `Execution mode: ${result.executionMode}`,
       `Parameters: ${result.parameterNames.length}`,
+      ...timingOutput(),
       "",
     ].join("\n");
   }
+  if (result.failure) throw new ReplayError(result.failure);
   return [
     "Executed one guarded read-only AgentReceipt replay.",
     ...(result.receipt ? [formatVerification(result.receipt)] : []),
+    `Execution mode: ${result.executionMode}`,
     `Receipt: ${result.receiptPath}`,
+    ...timingOutput(),
     "",
   ].join("\n");
 }
@@ -674,6 +688,17 @@ export async function executeCli(
       return codexCommand(parsed, dependencies);
     case "learn":
       return learnCommand(parsed, dependencies);
+    case "observe": {
+      rejectUnknownOptions(parsed, ["file"]);
+      requireNoPositionals(parsed.positionals, "observe");
+      const result = await observeFiles({
+        cwd: dependencies.cwd, files: stringOptions(parsed, "file"), environment: dependencies.environment,
+        now: dependencies.now, randomUUID: dependencies.randomUUID,
+      });
+      return ["Recorded a protected-file baseline without a model.",
+        `Receipt: .agentreceipt/receipts/${basename(result.receiptPath)}`, `Private capsule: ${result.capsulePath}`,
+        "Run `agentreceipt learn` with the capsule path to create a reusable consistency check.", ""].join("\n");
+    }
     case "replay":
       return replayCommand(parsed, dependencies);
     case "runback":
@@ -693,6 +718,8 @@ export type { FinalizationErrorCode, FinalizeReceiptOptions, FinalizeReceiptResu
 export { readRepository, readRepositoryChanges } from "./git.js";
 export { runVerification } from "./verification.js";
 export { replayRecipe, ReplayError } from "./replay.js";
+export { observeFiles } from "./observe.js";
+export type { ReplayTiming, ReplayStage } from "./replay-timing.js";
 export { createRunbackRelease, planLocalRunback } from "./runback.js";
 export {
   classifyPrivateCapture,

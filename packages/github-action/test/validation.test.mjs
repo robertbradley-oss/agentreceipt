@@ -24,8 +24,8 @@ const binding = {
   eventName: "pull_request",
 };
 
-async function fixture() {
-  const receipt = JSON.parse(await readFile(fixturePath, "utf8"));
+async function fixture(path = fixturePath) {
+  const receipt = JSON.parse(await readFile(path, "utf8"));
   const draftDigest = computeReceiptContentDigest(receipt);
   receipt.repository = {
     ...receipt.repository,
@@ -147,6 +147,21 @@ test("a finalized replay receipt with digest-only binding passes shared validati
   assert.equal(report.checks.find((entry) => entry.name === "integrity")?.status, "pass");
 });
 
+test("finalized batch receipts pass shared validation while contradictory evidence fails", async () => {
+  const receipt = await fixture(join(dirname(fixturePath), "replay.json"));
+  receipt.finalization.finalized_at = "2026-07-23T16:00:01Z";
+  receipt.events.find((event) => event.type === "command").details.hash_batch = {
+    version: 1, operation: "git_hash_object_stdin_paths", requested_steps: 2,
+    observed_output_records: 2, process_started: true, outcome: "completed",
+  };
+  receipt.integrity.content_digest = computeReceiptContentDigest(receipt);
+  const report = validateLoadedReceipt(receipt, binding, false);
+  assert.equal(report.passed, true, JSON.stringify(report.checks));
+  receipt.events.find((event) => event.type === "command").details.hash_batch.observed_output_records = 1;
+  receipt.integrity.content_digest = computeReceiptContentDigest(receipt);
+  assert.equal(validateLoadedReceipt(receipt, binding, false).passed, false);
+});
+
 test("a schema-valid draft receipt fails finalized lifecycle binding", async () => {
   const draft = JSON.parse(await readFile(fixturePath, "utf8"));
   draft.integrity.content_digest = computeReceiptContentDigest(draft);
@@ -154,6 +169,28 @@ test("a schema-valid draft receipt fails finalized lifecycle binding", async () 
   assert.equal(report.passed, false);
   assert.equal(report.checks.find((entry) => entry.name === "finalization")?.status, "fail");
   assert.equal(report.checks.find((entry) => entry.name === "repository_binding")?.status, "fail");
+});
+
+test("the direct observation surface passes shared validation and still requires finalization", async () => {
+  const receipt = await fixture(join(dirname(fixturePath), "replay.json"));
+  receipt.finalization.finalized_at = "2026-07-23T16:00:01Z";
+  delete receipt.extensions;
+  receipt.capture.adapter = "agentreceipt-observe";
+  receipt.capture.surface = "agentreceipt_direct_process";
+  receipt.integrity.content_digest = computeReceiptContentDigest(receipt);
+  assert.equal(validateLoadedReceipt(receipt, binding, false).passed, true);
+  const mismatched = structuredClone(receipt);
+  mismatched.capture.adapter = "agentreceipt-codex-exec";
+  mismatched.integrity.content_digest = computeReceiptContentDigest(mismatched);
+  assert.equal(validateLoadedReceipt(mismatched, binding, false).failureCode, "schema_invalid");
+  receipt.repository.binding_status = "draft";
+  delete receipt.repository.base_sha;
+  delete receipt.repository.head_sha;
+  delete receipt.finalization;
+  receipt.integrity.content_digest = computeReceiptContentDigest(receipt);
+  const report = validateLoadedReceipt(receipt, binding, false);
+  assert.equal(report.passed, false);
+  assert.equal(report.checks.find((entry) => entry.name === "finalization").status, "fail");
 });
 
 test("content tampering is rejected by independent digest verification", async () => {

@@ -30,6 +30,7 @@ interface ReceiptForSemanticValidation {
     finalized_at: string;
   };
   session: {
+    status: string;
     started_at: string;
     ended_at: string;
   };
@@ -37,6 +38,17 @@ interface ReceiptForSemanticValidation {
     id: string;
     sequence: number;
     timestamp: string;
+    type: string;
+    outcome: string;
+    details: {
+      exit_code?: number;
+      hash_batch?: {
+        requested_steps: number;
+        observed_output_records: number;
+        process_started: boolean;
+        outcome: string;
+      };
+    };
   }>;
   files: Array<{
     path: string;
@@ -46,6 +58,10 @@ interface ReceiptForSemanticValidation {
     checks: Array<{
       event_id?: string;
     }>;
+  };
+  capture: { adapter: string; source: string; surface: string; status: string };
+  extensions?: {
+    "dev.agentreceipt.recipe-replay"?: unknown;
   };
 }
 
@@ -196,6 +212,36 @@ function validateSemantics(value: AgentReceipt): ValidationIssue[] {
     }
   });
 
+  const { adapter, source, surface } = receipt.capture;
+  if (adapter === "agentreceipt-observe" || surface === "agentreceipt_direct_process") {
+    const commands = receipt.events.filter((event) => event.type === "command");
+    if (adapter !== "agentreceipt-observe" || surface !== "agentreceipt_direct_process"
+      || source !== "direct_observation" || receipt.extensions?.["dev.agentreceipt.recipe-replay"] !== undefined
+      || receipt.files.length !== 0 || commands.length < 1 || commands.length > 100
+      || (receipt.capture.status === "complete_for_declared_surface" && (receipt.session.status !== "completed"
+        || commands.some((event) => event.outcome !== "succeeded" || event.details.exit_code !== 0)))) {
+      issues.push(semanticIssue("/capture", "observationEvidence", "direct observation requires its own adapter and bounded read-only process evidence"));
+    }
+  }
+  const batchEvents = receipt.events.filter((event) => event.details.hash_batch !== undefined);
+  const command = batchEvents[0];
+  const batch = command?.details.hash_batch;
+  if (batch) {
+    const commands = receipt.events.filter((event) => event.type === "command");
+    const completed = batch.outcome === "completed";
+    if (adapter !== "agentreceipt-replay" || surface !== "agentreceipt_recipe_replay" || source !== "direct_observation"
+      || (receipt.capture.status === "complete_for_declared_surface" && receipt.session.status !== "completed")
+      || batchEvents.length !== 1 || command?.type !== "command" || commands.length !== 1
+      || batch.observed_output_records > batch.requested_steps
+      || batch.process_started === (batch.outcome === "spawn_failed")
+      || (!batch.process_started && (batch.observed_output_records !== 0 || command?.details.exit_code !== undefined))
+      || command?.outcome !== (completed ? "succeeded" : "failed")
+      || (completed && (batch.observed_output_records !== batch.requested_steps || command?.details.exit_code !== 0))
+      || (batch.outcome === "process_failed" && command?.details.exit_code === 0)
+      || (!completed && (receipt.session.status !== "failed" || receipt.capture.status !== "failed"))) {
+      issues.push(semanticIssue("/events", "batchEvidence", "batch metadata must agree with one process attempt and its observed outcome"));
+    }
+  }
   return issues;
 }
 
