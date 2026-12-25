@@ -4,6 +4,12 @@ AgentReceipt records an AI coding agent's observed activity: tool and command li
 
 The project is pre-alpha. Receipts are useful evidence, not proof that every action was observed or every claim is true.
 
+| If you want to… | Start here |
+| --- | --- |
+| Review a Codex task | [Wrap the task from the start](#capture-a-real-codex-run), then run `inspect`. A past chat cannot be reconstructed. |
+| Check a receipt against a pull request | [Finalize the committed draft](#finalize-a-committed-draft), then run the [local Action](#validate-a-finalized-receipt). |
+| Check that selected files stay unchanged | [Record a protected-file baseline](#check-protected-files) and replay the check after later commits. This runs without Codex. |
+
 ## Public demo
 
 1. **Capture locally.** AgentReceipt wraps one local Codex run and writes a sanitized **draft** receipt. Private capture data stays on the local machine; only the privacy-safe draft is selected for commit.
@@ -62,6 +68,26 @@ node packages/cli/dist/src/bin.js --help
 ```
 
 ## Observe, learn, replay, and runback
+
+### Check protected files
+
+After [building the CLI](#install-and-develop), start with a clean checkout that ignores `.agentreceipt/` and keeps that directory untracked. The following example protects two files in this repository. Replace the example IDs with the paths printed by `observe` and `learn`.
+
+```bash
+node packages/cli/dist/src/bin.js observe --file LICENSE --file docs/product-spec-v0.1.md
+node packages/cli/dist/src/bin.js learn .agentreceipt/private/capsules/CAPSULE-ID.json
+node packages/cli/dist/src/bin.js replay .agentreceipt/recipes/RECIPE-ID.json --dry-run
+node packages/cli/dist/src/bin.js replay .agentreceipt/recipes/RECIPE-ID.json
+node packages/cli/dist/src/bin.js inspect
+```
+
+Review the recipe before running it. A dry run checks the prerequisites without executing recorded steps or saving a receipt. Replay permits unrelated committed changes. If any selected file differs from the baseline, preflight stops. Review intentional changes before recording a new baseline.
+
+Select 1 to 100 tracked regular files. Eligible multi-file replays run one Git hashing process and verify every file independently before and after execution. Use `--sequential` for one process per step. Add `--timings` to show aggregate durations on successful runs. A process failure returns a nonzero exit code even if all files still match.
+
+Keep capsules, recipes and component releases private. See the [protected-file contract](docs/protected-files-contract-v0.1.md) and [batch evidence](docs/hash-batch-contract-v0.1.md).
+
+### Learn from a Codex observation
 
 AgentReceipt has two local reuse paths. **Replay** preserves one eligible observed workflow as a canonical, deterministic read-only recipe. **Runback** decomposes eligible evidence into functional components (observe, transform, act, verify, and recover) and checks whether they can be reused for a new structured request.
 
@@ -160,7 +186,7 @@ Omitting `--verify`, receiving an unknown or malformed event, losing the termina
 
 ## Finalize a committed draft
 
-The simulator and Codex adapter produce draft receipts. A draft preserves capture-start and capture-end SHAs and intentionally fails the GitHub Action's finalized-lifecycle check.
+The simulator, Codex adapter, direct observation and replay produce draft receipts. A draft preserves capture-start and capture-end SHAs and intentionally fails the GitHub Action's finalized-lifecycle check.
 
 After capture, copy the sanitized draft to a tracked path and commit it with the captured change. In GitHub Actions, check out the real event head with full history, build the workspace, and run the built CLI:
 

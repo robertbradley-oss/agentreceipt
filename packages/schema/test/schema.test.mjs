@@ -182,6 +182,67 @@ test("replay has one honest additive capture surface", async () => {
   assert.equal(validateReceipt(replay).valid, false);
 });
 
+test("the direct observation surface cannot claim Codex or replay evidence", async () => {
+  const receipt = await loadJson(join(examplesDirectory, "valid", "replay.json"));
+  receipt.capture.adapter = "agentreceipt-observe";
+  receipt.capture.surface = "agentreceipt_direct_process";
+  assert.equal(validateReceipt(receipt).valid, false);
+  delete receipt.extensions;
+  assert.equal(validateReceipt(receipt).valid, true);
+  for (const mutate of [
+    (value) => { value.capture.adapter = "agentreceipt-codex-exec"; },
+    (value) => { value.capture.surface = "codex_exec_jsonl"; },
+    (value) => { value.capture.source = "simulated"; },
+    (value) => { value.events.find((event) => event.type === "command").details.exit_code = 1; },
+  ]) {
+    const value = structuredClone(receipt);
+    mutate(value);
+    assert.equal(validateReceipt(value).valid, false);
+  }
+});
+
+test("batch metadata is bounded and agrees with a single process attempt", async () => {
+  const receipt = await loadJson(join(examplesDirectory, "valid", "replay.json"));
+  const batch = {
+    version: 1, operation: "git_hash_object_stdin_paths", requested_steps: 2,
+    observed_output_records: 2, process_started: true, outcome: "completed",
+  };
+  receipt.events.find((event) => event.type === "command").details.hash_batch = batch;
+  assert.equal(validateReceipt(receipt).valid, true);
+  for (const mutate of [
+    (value) => { value.events.find((event) => event.type === "command").details.hash_batch.observed_output_records = 1; },
+    (value) => { value.events.find((event) => event.type === "command").details.hash_batch.observed_output_records = 3; },
+    (value) => { value.events.find((event) => event.type === "command").details.hash_batch.process_started = false; },
+    (value) => { value.events.find((event) => event.type === "command").details.hash_batch.raw_output = "PRIVATE_OUTPUT_CANARY"; },
+    (value) => { value.events.find((event) => event.type === "command").details.hash_batch.outcome = "process_failed"; },
+    (value) => { delete value.extensions["dev.agentreceipt.recipe-replay"]; },
+    (value) => { value.extensions["dev.agentreceipt.unexpected"] = {}; },
+    (value) => { value.events[0].details.hash_batch = batch; },
+    (value) => { value.extensions["dev.agentreceipt.recipe-replay"].recipe_digest = "missing"; },
+    (value) => { value.extensions["dev.agentreceipt.recipe-replay"].raw_command = "PRIVATE_COMMAND_CANARY"; },
+    (value) => { value.capture.source = "simulated"; },
+    (value) => { value.session.status = "failed"; },
+    (value) => { value.events.find((event) => event.type === "command").details.exit_code = 9; },
+  ]) {
+    const value = structuredClone(receipt);
+    mutate(value);
+    assert.equal(validateReceipt(value).valid, false);
+  }
+  batch.outcome = "timed_out";
+  batch.observed_output_records = 0;
+  receipt.session.status = "failed";
+  receipt.capture.status = "failed";
+  const command = receipt.events.find((event) => event.type === "command");
+  command.outcome = "failed";
+  delete command.details.exit_code;
+  assert.equal(validateReceipt(receipt).valid, true);
+  batch.outcome = "spawn_failed";
+  batch.process_started = false;
+  assert.equal(validateReceipt(receipt).valid, true);
+  batch.observed_output_records = 1;
+  assert.equal(validateReceipt(receipt).valid, false);
+});
+
 test("repository paths cannot be absolute or traverse upward", async () => {
   const receipt = await loadJson(join(examplesDirectory, "valid", "minimal.json"));
 

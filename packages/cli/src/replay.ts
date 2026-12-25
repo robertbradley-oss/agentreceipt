@@ -6,15 +6,18 @@ import { assertReceipt, type AgentReceipt } from "@agentreceipt/schema";
 import { CliError } from "./errors.js";
 import {
   controlledGitEnvironment,
+  areTrackedRepositoryFiles,
   hashRepositoryFile,
   isTrackedRepositoryFile,
   readGitExecutableVersion,
   readRepository,
 } from "./git.js";
 import { sha256 } from "./json.js";
-import { readPrivateJson } from "./private-artifacts.js";
-import { type AgentRecipe, type StoredParameter, validateRecipe } from "./recipe.js";
+import { assertReadOnlyStorage, readPrivateJson } from "./private-artifacts.js";
+import { type AgentRecipe, type StoredParameter, REPLAY_LIMITATIONS, validateRecipe } from "./recipe.js";
 import { writeCompletedReceipt } from "./storage.js";
+import { ReplayTimer, type ReplayTiming } from "./replay-timing.js";
+import { eligibleHashBatchPaths, runHashBatch, type HashBatchResult } from "./hash-batch.js";
 import type { RepositorySnapshot } from "./types.js";
 
 const PARAMETER_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -33,6 +36,7 @@ export type ReplayErrorCode =
   | "repository_state_mismatch"
   | "unsupported_action"
   | "verification_failed"
+  | "execution_failed"
   | "read_only_violation"
   | "internal_error";
 
@@ -40,7 +44,17 @@ export class ReplayError extends CliError {
   readonly code: ReplayErrorCode;
 
   constructor(code: ReplayErrorCode) {
-    super(`Replay failed safely (${code}).`);
+    const guidance: Record<ReplayErrorCode, string> = {
+      parameter_missing: "Supply every declared parameter exactly once.",
+      preflight_failed: "Check the recorded Git version and protected-file baselines. Intentionally changed protected files require a new reviewed baseline.",
+      repository_state_mismatch: "Use the bound repository with a clean Git worktree.",
+      unsupported_action: "The recipe contains an operation outside the supported read-only grammar.",
+      verification_failed: "The run failed verification. Inspect the saved receipt before another attempt.",
+      execution_failed: "A read-only process failed. Inspect the latest receipt for the recorded outcome.",
+      read_only_violation: "Repository state changed during execution. Inspect the saved receipt and repository changes.",
+      internal_error: "The result could not be recorded reliably. Check local artifact storage before another attempt.",
+    };
+    super(`Replay failed safely (${code}). ${guidance[code]}`);
     this.name = "ReplayError";
     this.code = code;
   }
@@ -54,6 +68,8 @@ export interface ReplayOptions {
   environment: NodeJS.ProcessEnv;
   now?: () => Date;
   randomUUID?: () => string;
+  onTiming?: (timing: ReplayTiming) => void | Promise<void>;
+  execution?: "auto" | "sequential";
 }
 
 export interface ReplayResult {
@@ -62,12 +78,15 @@ export interface ReplayResult {
   parameterNames: string[];
   receiptPath?: string;
   receipt?: AgentReceipt;
+  executionMode: "batch" | "sequential";
+  failure?: "execution_failed" | "read_only_violation" | "verification_failed";
 }
 
 export interface ReplayDependencies {
   readRepository: typeof readRepository;
   hashRepositoryFile: typeof hashRepositoryFile;
   isTrackedRepositoryFile: typeof isTrackedRepositoryFile;
+  areTrackedRepositoryFiles: typeof areTrackedRepositoryFiles;
   readGitExecutableVersion: typeof readGitExecutableVersion;
   runDirectProcess: (
     executable: string,
@@ -76,6 +95,7 @@ export interface ReplayDependencies {
     environment: NodeJS.ProcessEnv,
   ) => Promise<number>;
   writeCompletedReceipt: typeof writeCompletedReceipt;
+  runHashBatch: typeof runHashBatch;
 }
 
 interface ReceiptEvent {
@@ -151,7 +171,7 @@ function controlledEnvironment(
   return controlled;
 }
 
-async function runDirectProcess(
+export async function runDirectProcess(
   executable: string,
   args: string[],
   cwd: string,
@@ -163,6 +183,7 @@ async function runDirectProcess(
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
     env: environment,
+    timeout: 30_000,
   });
   child.stdout?.on("data", () => undefined);
   child.stderr?.on("data", () => undefined);
@@ -176,57 +197,83 @@ function receiptEvent(event: ReceiptEvent): ReceiptEvent & { evidence_digest: `s
   return { ...event, evidence_digest: sha256(event) };
 }
 
-function createReplayReceipt(options: {
-  recipe: AgentRecipe;
+interface ReadOnlyChecks {
+  processExitCodes: number[];
+  verificationPassed: boolean;
+  readOnlyViolation: boolean;
+  hashBatch?: HashBatchResult;
+}
+
+function readOnlyFailure(checks: ReadOnlyChecks): ReplayResult["failure"] {
+  if (checks.readOnlyViolation) return "read_only_violation";
+  if (checks.processExitCodes.some((code) => code !== 0)
+    || (checks.hashBatch && checks.hashBatch.outcome !== "completed")) return "execution_failed";
+  return checks.verificationPassed ? undefined : "verification_failed";
+}
+
+export function createReadOnlyReceipt(options: ReadOnlyChecks & {
   receiptId: string;
   sessionId: string;
   startedAt: Date;
   endedAt: Date;
   repositoryBefore: RepositorySnapshot;
   repositoryAfter: RepositorySnapshot;
-  processExitCodes: number[];
   processDurations: number[];
-  verificationPassed: boolean;
-  readOnlyViolation: boolean;
-}): AgentReceipt {
-  const failed = options.processExitCodes.some((code) => code !== 0)
-    || !options.verificationPassed
-    || options.readOnlyViolation;
+} & ({ mode: "replay"; recipe: AgentRecipe } | { mode: "observe"; limitations: string[] })): AgentReceipt {
+  const observation = options.mode === "observe";
+  const operation = observation ? "observation" : "replay";
+  const eventId = (sequence: number) => `evt_${options.mode}_${String(sequence).padStart(6, "0")}`;
+  const failed = readOnlyFailure(options) !== undefined;
   const timestamp = (date: Date) => date.toISOString();
   const events: ReceiptEvent[] = [{
-    id: "evt_replay_000000",
+    id: eventId(0),
     sequence: 0,
     timestamp: timestamp(options.startedAt),
     type: "session",
     outcome: "started",
-    summary: "Guarded AgentReceipt recipe replay started.",
+    summary: `Guarded AgentReceipt ${operation} started.`,
     details: { phase: "start", source_event: "adapter", time_basis: "adapter_observed" },
   }];
   options.processExitCodes.forEach((exitCode, index) => {
+    const batch = options.hashBatch;
+    const reportedCode = batch ? batch.exitCode : exitCode;
+    const succeeded = batch ? batch.outcome === "completed" : exitCode === 0;
     events.push({
-      id: `evt_replay_${String(events.length).padStart(6, "0")}`,
+      id: eventId(events.length),
       sequence: events.length,
       timestamp: timestamp(options.endedAt),
       type: "command",
-      outcome: exitCode === 0 ? "succeeded" : "failed",
-      summary: "A guarded direct read-only recipe process completed; arguments and output were discarded.",
+      outcome: succeeded ? "succeeded" : "failed",
+      summary: batch
+        ? batch.processStarted ? "One batch process finished. Individual file outcomes are unavailable." : "The batch process could not start."
+        : "A read-only process was attempted. Arguments and output were discarded.",
       duration_ms: options.processDurations[index] ?? 0,
       details: {
         command: "<redacted deterministic read-only process>",
-        exit_code: exitCode,
+        ...(reportedCode === null ? {} : { exit_code: reportedCode }),
+        ...(batch ? {
+          hash_batch: {
+            version: 1,
+            operation: "git_hash_object_stdin_paths",
+            requested_steps: batch.requestedSteps,
+            observed_output_records: batch.observedOutputRecords,
+            process_started: batch.processStarted,
+            outcome: batch.outcome,
+          },
+        } : {}),
         source_event: "adapter",
         time_basis: "adapter_observed",
       },
     });
   });
-  const verificationEventId = `evt_replay_${String(events.length).padStart(6, "0")}`;
+  const verificationEventId = eventId(events.length);
   events.push({
     id: verificationEventId,
     sequence: events.length,
     timestamp: timestamp(options.endedAt),
     type: "file",
     outcome: options.verificationPassed ? "succeeded" : "failed",
-    summary: "The declared repository file assertion was checked independently.",
+    summary: "The declared repository file assertions were checked independently.",
     details: {
       file_path: "<redacted-repository-relative-path>",
       file_action: "read",
@@ -234,7 +281,7 @@ function createReplayReceipt(options: {
       time_basis: "adapter_observed",
     },
   });
-  const gitEventId = `evt_replay_${String(events.length).padStart(6, "0")}`;
+  const gitEventId = eventId(events.length);
   events.push({
     id: gitEventId,
     sequence: events.length,
@@ -243,7 +290,7 @@ function createReplayReceipt(options: {
     outcome: options.readOnlyViolation ? "failed" : "info",
     summary: options.readOnlyViolation
       ? "Independent repository inspection detected a read-only policy violation."
-      : "Independent repository inspection found no replay mutation.",
+      : `Independent repository inspection found no ${operation} mutation.`,
     details: {
       git_action: "status",
       commit_sha: options.repositoryAfter.headSha,
@@ -252,12 +299,12 @@ function createReplayReceipt(options: {
     },
   });
   events.push({
-    id: `evt_replay_${String(events.length).padStart(6, "0")}`,
+    id: eventId(events.length),
     sequence: events.length,
     timestamp: timestamp(options.endedAt),
     type: "session",
     outcome: failed ? "failed" : "succeeded",
-    summary: "Guarded AgentReceipt recipe replay finished.",
+    summary: `Guarded AgentReceipt ${operation} finished.`,
     details: { phase: "finish", source_event: "adapter", time_basis: "adapter_observed" },
   });
 
@@ -266,8 +313,8 @@ function createReplayReceipt(options: {
     receipt_id: options.receiptId,
     created_at: timestamp(options.endedAt),
     task: {
-      title: "Replay a learned local recipe",
-      description: "Execute one explicitly selected deterministic read-only AgentReceipt recipe.",
+      title: observation ? "Record a protected-file baseline" : "Replay a learned local recipe",
+      description: observation ? "Observe explicitly selected tracked files through the owned read-only runner." : "Execute one explicitly selected deterministic read-only AgentReceipt recipe.",
       source: "automation",
     },
     session: {
@@ -276,7 +323,7 @@ function createReplayReceipt(options: {
       ended_at: timestamp(options.endedAt),
       status: failed ? "failed" : "completed",
     },
-    agent: { name: "AgentReceipt Replay", version: "0.1.0" },
+    agent: { name: observation ? "AgentReceipt Observe" : "AgentReceipt Replay", version: "0.1.0" },
     repository: {
       provider: "github",
       owner: options.repositoryBefore.owner,
@@ -287,15 +334,15 @@ function createReplayReceipt(options: {
       capture_end_sha: options.repositoryAfter.headSha,
     },
     capture: {
-      adapter: "agentreceipt-replay",
+      adapter: observation ? "agentreceipt-observe" : "agentreceipt-replay",
       adapter_version: "0.1.0",
       source: "direct_observation",
-      surface: "agentreceipt_recipe_replay",
+      surface: observation ? "agentreceipt_direct_process" : "agentreceipt_recipe_replay",
       status: failed ? "failed" : "complete_for_declared_surface",
       capabilities: ["lifecycle", "commands", "files", "git"],
       observed_capabilities: ["lifecycle", "commands", "files", "git"],
       unavailable_capabilities: [
-        "host activity outside the AgentReceipt-owned recipe runner",
+        "host activity outside the AgentReceipt read-only runner",
         "general shell, network, interactive, random, clock-dependent, and write-capable actions",
       ],
       record_counts: {
@@ -305,7 +352,9 @@ function createReplayReceipt(options: {
         malformed: 0,
       },
       terminal_event_received: true,
-      limitations: [...options.recipe.limitations],
+      // A reviewed local recipe can still contain private prose. Only publish the runner's own limitations.
+      limitations: [...(options.mode === "replay" ? REPLAY_LIMITATIONS : options.limitations),
+        ...(options.hashBatch ? ["Batch output records are counted without retaining digests. Partial output does not prove which individual steps completed."] : [])],
     },
     privacy: {
       capture_level: "metadata",
@@ -321,7 +370,7 @@ function createReplayReceipt(options: {
       tests: { passed: 0, failed: 0, skipped: 0 },
       checks: [
         {
-          name: "Declared read-only file assertion",
+          name: "Declared read-only file assertions",
           status: options.verificationPassed ? "passed" : "failed",
           event_id: verificationEventId,
         },
@@ -332,7 +381,7 @@ function createReplayReceipt(options: {
         },
       ],
     },
-    extensions: {
+    extensions: options.mode === "observe" ? {} : {
       "dev.agentreceipt.recipe-replay": {
         recipe_digest: options.recipe.integrity.content_digest,
         source_receipt_content_digest: options.recipe.source.source_receipt_content_digest,
@@ -356,43 +405,69 @@ export async function replayRecipe(
   options: ReplayOptions,
   overrides: Partial<ReplayDependencies> = {},
 ): Promise<ReplayResult> {
+  const timer = new ReplayTimer();
+  let status: ReplayTiming["status"] = "failed";
+  try {
+    const result = await replayMeasured(options, overrides, timer);
+    status = result.dryRun ? "dry_run" : result.failure ? "failed" : "completed";
+    return result;
+  } finally { timer.report(status, options.onTiming); }
+}
+
+async function replayMeasured(options: ReplayOptions, overrides: Partial<ReplayDependencies>, timer: ReplayTimer): Promise<ReplayResult> {
   const now = options.now ?? (() => new Date());
   const uuid = options.randomUUID ?? randomUUID;
   const dependencies: ReplayDependencies = {
     readRepository,
     hashRepositoryFile,
     isTrackedRepositoryFile,
+    areTrackedRepositoryFiles,
     readGitExecutableVersion,
     runDirectProcess,
     writeCompletedReceipt,
+    runHashBatch,
     ...overrides,
   };
-  const repository = await dependencies.readRepository(options.cwd);
+  const repository = await timer.measure("repository_before", () => dependencies.readRepository(options.cwd));
   if (!repository.isClean) throw new ReplayError("repository_state_mismatch");
-  const rawRecipe = await readPrivateJson(repository.root, options.recipePath, "recipe");
-  validateRecipe(rawRecipe);
-  const recipe = rawRecipe;
+  const recipe = await timer.measure("recipe_load", async () => {
+    const value = await readPrivateJson(repository.root, options.recipePath, "recipe");
+    validateRecipe(value);
+    await assertReadOnlyStorage(repository.root, "replay");
+    return value;
+  });
   if (
     recipe.repository.owner.toLowerCase() !== repository.owner.toLowerCase()
     || recipe.repository.name.toLowerCase() !== repository.name.toLowerCase()
   ) throw new ReplayError("repository_state_mismatch");
 
-  const parameters = safePublicParameters(recipe, options.parameters);
-  assertSecretNames(recipe, options.environment);
+  const parameters = await timer.measure("parameters", () => {
+    const values = safePublicParameters(recipe, options.parameters);
+    assertSecretNames(recipe, options.environment);
+    return values;
+  });
   const expectedVersion = recipe.preconditions.required_programs[0]?.version;
-  if (!expectedVersion || await dependencies.readGitExecutableVersion(repository.root) !== expectedVersion) {
+  if (!expectedVersion || await timer.measure("program_check", () => dependencies.readGitExecutableVersion(repository.root)) !== expectedVersion) {
     throw new ReplayError("preflight_failed");
   }
-  for (const file of recipe.preconditions.required_files) {
-    const path = resolvePath(file.path, parameters);
+  const files = recipe.preconditions.required_files.map((file) => ({ ...file, path: resolvePath(file.path, parameters) }));
+  const tracked = await timer.measure("tracked_files", async () => {
+    // Preserve existing injected single-file guards for callers and fault-injection tests.
+    if (overrides.isTrackedRepositoryFile && !overrides.areTrackedRepositoryFiles) {
+      for (const file of files) if (!await dependencies.isTrackedRepositoryFile(repository.root, file.path)) return false;
+      return true;
+    }
+    return dependencies.areTrackedRepositoryFiles(repository.root, files.map((file) => file.path));
+  });
+  if (!tracked) throw new ReplayError("preflight_failed");
+  for (const file of files) {
     if (
-      !await dependencies.isTrackedRepositoryFile(repository.root, path)
-      || await dependencies.hashRepositoryFile(repository.root, path).catch(() => undefined) !== file.digest
+      await timer.measure("input_hashes", () => dependencies.hashRepositoryFile(repository.root, file.path).catch(() => undefined)) !== file.digest
     ) {
       throw new ReplayError("preflight_failed");
     }
   }
-  const resolvedSteps = recipe.steps.map((step) => {
+  const resolvedSteps = await timer.measure("action_validation", () => recipe.steps.map((step) => {
     const args = step.arguments.map((argument) => resolveValue(argument, parameters));
     if (
       step.executable !== "git"
@@ -403,13 +478,20 @@ export async function replayRecipe(
       || step.environment_names.length !== 0
     ) throw new ReplayError("unsupported_action");
     return { step, args };
-  });
+  }));
+
+  if (options.execution !== undefined && options.execution !== "auto" && options.execution !== "sequential") throw new ReplayError("unsupported_action");
+  const batchPaths = resolvedSteps.map(({ args }) => args[2]!);
+  const useBatch = options.execution !== "sequential" && eligibleHashBatchPaths(batchPaths)
+    && (!overrides.runDirectProcess || overrides.runHashBatch !== undefined);
+  const executionMode = useBatch ? "batch" as const : "sequential" as const;
 
   if (options.dryRun) {
     return {
       dryRun: true,
       stepCount: resolvedSteps.length,
       parameterNames: recipe.parameters.map((parameter) => parameter.name).sort(),
+      executionMode,
     };
   }
 
@@ -423,29 +505,41 @@ export async function replayRecipe(
   const startedAt = now();
   const processExitCodes: number[] = [];
   const processDurations: number[] = [];
-  for (const { step, args } of resolvedSteps) {
+  let hashBatch: HashBatchResult | undefined;
+  if (useBatch) {
     const processStarted = now();
-    const exitCode = await dependencies.runDirectProcess(
-      process.env.AGENTRECEIPT_GIT_PATH ?? step.executable,
-      args,
-      repository.root,
-      controlledEnvironment(recipe, options.environment, step.environment_names),
-    ).catch(() => 1);
-    processExitCodes.push(exitCode);
+    hashBatch = await timer.measure("execution", () => dependencies.runHashBatch({
+      executable: process.env.AGENTRECEIPT_GIT_PATH ?? "git", cwd: repository.root, paths: batchPaths,
+      environment: controlledEnvironment(recipe, options.environment, []), objectIdLength: repository.headSha.length === 64 ? 64 : 40,
+    }));
+    processExitCodes.push(hashBatch.exitCode ?? 1);
     processDurations.push(Math.max(0, now().getTime() - processStarted.getTime()));
-    if (exitCode !== step.expected_exit_code) break;
+  } else {
+    for (const { step, args } of resolvedSteps) {
+      const processStarted = now();
+      const exitCode = await timer.measure("execution", () => dependencies.runDirectProcess(
+        process.env.AGENTRECEIPT_GIT_PATH ?? step.executable,
+        args,
+        repository.root,
+        controlledEnvironment(recipe, options.environment, step.environment_names),
+      ).catch(() => 1));
+      processExitCodes.push(exitCode);
+      processDurations.push(Math.max(0, now().getTime() - processStarted.getTime()));
+      if (exitCode !== step.expected_exit_code) break;
+    }
   }
 
-  let verificationPassed = false;
-  if (processExitCodes.length === resolvedSteps.length && processExitCodes.every((code) => code === 0)) {
-    const verificationPath = resolvePath(recipe.verification.path, parameters);
-    verificationPassed = await dependencies.hashRepositoryFile(repository.root, verificationPath).catch(() => undefined)
-      === recipe.verification.digest;
+  // Process status and file verification are independent evidence, even after a failed attempt.
+  let verificationPassed = true;
+  for (const file of files) {
+    if (await timer.measure("verification", () => dependencies.hashRepositoryFile(repository.root, file.path).catch(() => undefined)) !== file.digest) {
+      verificationPassed = false;
+    }
   }
-  const repositoryAfter = await dependencies.readRepository(repository.root).catch(() => ({
+  const repositoryAfter = await timer.measure("repository_after", () => dependencies.readRepository(repository.root).catch(() => ({
     ...repository,
     isClean: false,
-  }));
+  })));
   const readOnlyViolation = !repositoryAfter.isClean
     || repositoryAfter.headSha !== repository.headSha
     || repositoryAfter.branch !== repository.branch
@@ -453,9 +547,12 @@ export async function replayRecipe(
     || repositoryAfter.name.toLowerCase() !== repository.name.toLowerCase();
   const endedAt = now();
   const receiptId = uuid();
+  const checks = { processExitCodes, verificationPassed, readOnlyViolation, ...(hashBatch ? { hashBatch } : {}) };
+  const failure = readOnlyFailure(checks);
   let receipt: AgentReceipt;
   try {
-    receipt = createReplayReceipt({
+    receipt = await timer.measure("receipt_creation", () => createReadOnlyReceipt({
+      mode: "replay",
       recipe,
       receiptId,
       sessionId: uuid(),
@@ -463,16 +560,17 @@ export async function replayRecipe(
       endedAt,
       repositoryBefore: repository,
       repositoryAfter,
-      processExitCodes,
       processDurations,
-      verificationPassed,
-      readOnlyViolation,
-    });
+      ...checks,
+    }));
   } catch {
     throw new ReplayError("internal_error");
   }
-  const receiptPath = await dependencies.writeCompletedReceipt(repository.root, receiptId, receipt).catch(() => {
-    throw new ReplayError("internal_error");
+  const receiptPath = await timer.measure("receipt_write", async () => {
+    await assertReadOnlyStorage(repository.root, "replay");
+    return dependencies.writeCompletedReceipt(repository.root, receiptId, receipt).catch(() => {
+      throw new ReplayError("internal_error");
+    });
   });
   return {
     dryRun: false,
@@ -480,5 +578,7 @@ export async function replayRecipe(
     parameterNames: recipe.parameters.map((parameter) => parameter.name).sort(),
     receiptPath,
     receipt,
+    executionMode,
+    ...(failure ? { failure } : {}),
   };
 }

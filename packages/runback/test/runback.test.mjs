@@ -4,10 +4,48 @@ import {
   ComponentCatalog,
   Housekeeper,
   PreflightPlanner,
+  normalizeNeed,
+  scoreComponent,
 } from "../dist/src/index.js";
 
 const NOW = "2026-08-06T20:00:00.000Z";
 const now = () => new Date(NOW);
+
+test("indexed ranking matches full scan through aliases, evidence updates, merge, and caller mutation", () => {
+  const catalog = new ComponentCatalog({ now });
+  for (let index = 0; index < 80; index++) {
+    catalog.submitTrace({ traceRef: `trace-${index}`, components: [observation({
+      tool: `tool_${index}`, capability: `capability_${index % 8}`, aliases: [`alias_${index % 5}`],
+      outcome: index % 7 === 0 ? "failure" : "success",
+    })] });
+  }
+  const compare = (target) => {
+    for (const capability of ["capability_1", "alias_2", "missing"]) {
+      const need = normalizeNeed({ id: "lookup", function: "observe", capability, aliases: ["alias_4"], inputs: ["workspace"], outputs: ["project_map"] });
+      const policy = { allowedScopes: ["workspace:read"] };
+      const expected = target.components(need.function).map((entry) => scoreComponent(entry, need, policy, now()))
+        .filter(Boolean).sort((a, b) => b.score - a.score || a.component.id.localeCompare(b.component.id));
+      const result = target.rank(need, policy);
+      assert.deepEqual(result, expected);
+      if (result[0]) {
+        result[0].component.evidence.length = 0;
+        result[0].component.aliases.push("injected_alias");
+      }
+      assert.deepEqual(target.rank(need, policy), expected);
+    }
+    assert.deepEqual(target.rank({ id: "none", function: "verify", capability: "alias_2" }, { allowedScopes: ["workspace:read"] }), []);
+  };
+  compare(catalog);
+  const component = catalog.components()[1];
+  catalog.recordUse(component.id, { ...observation(), traceRef: "later-failure", receiptId: "later-failure", outcome: "failure" });
+  compare(catalog);
+  catalog.submitTrace({ traceRef: "later-success", components: [observation({ tool: "tool_1", capability: "capability_1", aliases: ["fresh_alias"] })] });
+  compare(catalog);
+  assert.equal(catalog.rank({ id: "fresh", function: "observe", capability: "fresh_alias" }, { allowedScopes: ["workspace:read"] }).length, 1);
+  const restored = new ComponentCatalog({ now });
+  restored.mergeSnapshot(catalog.snapshot());
+  compare(restored);
+});
 
 function observation(overrides = {}) {
   return {
